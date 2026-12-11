@@ -44,6 +44,7 @@
 #include "rules/traffic_filter.hpp"
 #include "rules/policy_table.hpp"
 #include "core/port_tracker.hpp"
+#define CLEW_TEST_HOOKS
 #include "core/syn_parker.hpp"
 #include "core/system_dns.hpp"
 #include "udp/udp_port_tracker.hpp"
@@ -889,6 +890,403 @@ TEST(syn_parker_config_is_clamped) {
     clew::syn_parker high(*pt, 500, 100000);
     ASSERT_EQ(high.watchdog_ms(), clew::syn_parker::MAX_WATCHDOG_MS);
     ASSERT_EQ(high.pool_size(), clew::syn_parker::MAX_POOL);
+}
+
+// ---- syn_parker C3a deterministic concurrency & generation tests ----
+
+TEST(syn_parker_stale_qpc_unpublished_slot_not_abandoned) {
+    auto pt = std::make_unique<PortTracker>();
+    clew::syn_parker parker(*pt, /*watchdog_ms=*/20, /*pool_size=*/32);
+
+    std::vector<slot_state> sent;
+    parker.test_set_sender([&](const uint8_t*, UINT, const WINDIVERT_ADDRESS*, slot_state d) {
+        sent.push_back(d);
+        return true;
+    });
+
+    uint8_t pkt[32] = {0x45, 0x00, 0x00, 0x20};
+    WINDIVERT_ADDRESS addr{};
+    addr.Timestamp = 1'000'000;
+
+    // Prime slot 0 with an aged timestamp, then free it (simulates stale reuse)
+    parker.test_set_pool_hint(0);
+    auto stale = parker.park(pkt, sizeof(pkt), addr, 7100);
+    ASSERT_EQ(stale.idx, 0u);
+    parker.test_backdate_slot_qpc(0, 100);
+    parker.free_slot(0);
+
+    // Pause NETWORK worker after alloc() (in_use=true, park_qpc=0) and before publish
+    std::promise<void> entered_alloc;
+    std::promise<void> allow_publish;
+    auto entered_f = entered_alloc.get_future();
+    auto allow_f   = allow_publish.get_future().share();
+    std::atomic<int> age_hook_hits{0};
+
+    parker.test_set_pool_hint(0);
+    parker.test_set_after_alloc_hook([&](uint32_t idx, uint16_t port) {
+        if (idx == 0 && port == 7101) {
+            entered_alloc.set_value();
+            allow_f.wait();
+        }
+    });
+    parker.test_set_after_age_hook([&](uint32_t, uint32_t) {
+        age_hook_hits.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    clew::parked_ref new_ref{NO_POOL_IDX, 0};
+    std::thread worker([&] {
+        new_ref = parker.park(pkt, sizeof(pkt), addr, 7101);
+    });
+
+    entered_f.wait();
+
+    // Sweep while slot 0 is allocated but unpublished: must skip completely
+    parker.test_sweep(/*force=*/false);
+    ASSERT_EQ(age_hook_hits.load(), 0);
+    ASSERT_EQ(parker.snapshot().released_by_watchdog, 0u);
+    ASSERT_EQ(parker.snapshot().pool_in_use, 1u);
+    ASSERT_TRUE(pt->state(7101) == slot_state::empty);
+    ASSERT_TRUE(sent.empty());
+
+    // Resume NETWORK worker and complete parking before clearing hooks
+    allow_publish.set_value();
+    worker.join();
+    parker.test_set_after_alloc_hook(nullptr);
+    parker.test_set_after_age_hook(nullptr);
+
+    ASSERT_EQ(new_ref.idx, 0u);
+    ASSERT_EQ(new_ref.gen, 2u);
+    ASSERT_TRUE(pt->try_park(7101, pt->load(7101).word, new_ref.gen, new_ref.idx));
+
+    // Freshly published slot must not be abandoned by an immediate sweep
+    parker.test_sweep(/*force=*/false);
+    ASSERT_TRUE(pt->state(7101) == slot_state::pending);
+    ASSERT_EQ(parker.snapshot().released_by_watchdog, 0u);
+
+    // Proxied decision lands and releases the parked SYN
+    auto pub = pt->publish(7101, slot_state::proxied, make_entry(0x01010101, 443, 0), addr.Timestamp - 10);
+    ASSERT_TRUE(pub.outcome == publish_outcome::released_parked);
+    ASSERT_EQ(pub.parked.idx, 0u);
+    ASSERT_EQ(pub.parked.gen, 2u);
+
+    parker.release(pub.parked, 7101, slot_state::proxied);
+    parker.test_drain_queue();
+
+    const auto snap = parker.snapshot();
+    ASSERT_EQ(sent.size(), 1u);
+    ASSERT_TRUE(sent[0] == slot_state::proxied);
+    ASSERT_EQ(snap.released_by_decision, 1u);
+    ASSERT_EQ(snap.released_by_watchdog, 0u);
+    ASSERT_EQ(snap.gen_mismatch, 0u);
+    ASSERT_EQ(snap.pool_in_use, 0u);
+    ASSERT_TRUE(pt->should_reflect(7101));
+}
+
+TEST(syn_parker_slot_reuse_during_sweep_cannot_abandon_new_gen) {
+    auto run_case = [](uint16_t old_port, uint16_t new_port) {
+        auto pt = std::make_unique<PortTracker>();
+        clew::syn_parker parker(*pt, /*watchdog_ms=*/20, /*pool_size=*/32);
+
+        std::vector<slot_state> sent;
+        parker.test_set_sender([&](const uint8_t*, UINT, const WINDIVERT_ADDRESS*, slot_state d) {
+            sent.push_back(d);
+            return true;
+        });
+
+        uint8_t pkt[32] = {0x45, 0x00, 0x00, 0x20};
+        WINDIVERT_ADDRESS addr1{};
+        addr1.Timestamp = 2'000'000;
+        WINDIVERT_ADDRESS addr2{};
+        addr2.Timestamp = 2'050'000;
+
+        // Park old flow on slot 0 and age it past watchdog_ms
+        parker.test_set_pool_hint(0);
+        auto r1 = parker.park(pkt, sizeof(pkt), addr1, old_port);
+        ASSERT_EQ(r1.idx, 0u);
+        ASSERT_EQ(r1.gen, 1u);
+        ASSERT_TRUE(pt->try_park(old_port, pt->load(old_port).word, r1.gen, r1.idx));
+        parker.test_backdate_slot_qpc(0, 100);
+
+        // Pause sweep() right after age check passes for (idx=0, gen=1)
+        std::promise<void> sweep_paused;
+        std::promise<void> resume_sweep;
+        auto paused_f = sweep_paused.get_future();
+        auto resume_f = resume_sweep.get_future().share();
+
+        parker.test_set_after_age_hook([&](uint32_t idx, uint32_t gen) {
+            if (idx == 0 && gen == 1u) {
+                sweep_paused.set_value();
+                resume_f.wait();
+            }
+        });
+
+        std::thread sweeper([&] {
+            parker.test_sweep(/*force=*/false);
+        });
+
+        paused_f.wait();
+
+        // While old sweep is paused: close old flow, free slot 0, and reuse slot 0 for new flow
+        auto freed = pt->on_close(old_port, addr1.Timestamp + 10);
+        ASSERT_TRUE(freed.has_value());
+        ASSERT_EQ(*freed, 0u);
+        parker.free_slot(*freed);
+
+        parker.test_set_pool_hint(0);
+        auto r2 = parker.park(pkt, sizeof(pkt), addr2, new_port);
+        ASSERT_EQ(r2.idx, 0u);
+        ASSERT_EQ(r2.gen, 2u);
+        ASSERT_TRUE(pt->try_park(new_port, pt->load(new_port).word, r2.gen, r2.idx));
+
+        // Resume old sweep: must recognize gen mismatch and leave new flow pending
+        resume_sweep.set_value();
+        sweeper.join();
+        parker.test_set_after_age_hook(nullptr);
+
+        ASSERT_TRUE(pt->state(new_port) == slot_state::pending);
+        ASSERT_EQ(parker.snapshot().released_by_watchdog, 0u);
+        ASSERT_EQ(parker.snapshot().gen_mismatch, 0u);
+        ASSERT_EQ(parker.snapshot().pool_in_use, 1u);
+        ASSERT_TRUE(sent.empty());
+
+        // New flow still gets released cleanly by Proxied decision
+        auto pub = pt->publish(new_port, slot_state::proxied, make_entry(0x02020202, 443, 0), addr2.Timestamp - 10);
+        ASSERT_TRUE(pub.outcome == publish_outcome::released_parked);
+        ASSERT_EQ(pub.parked.idx, 0u);
+        ASSERT_EQ(pub.parked.gen, 2u);
+        parker.release(pub.parked, new_port, slot_state::proxied);
+        parker.test_drain_queue();
+
+        ASSERT_EQ(sent.size(), 1u);
+        ASSERT_TRUE(sent[0] == slot_state::proxied);
+        ASSERT_EQ(parker.snapshot().released_by_decision, 1u);
+        ASSERT_EQ(parker.snapshot().gen_mismatch, 0u);
+        ASSERT_EQ(parker.snapshot().pool_in_use, 0u);
+    };
+
+    run_case(/*old_port=*/7201, /*new_port=*/7202);   // cross-port slot reuse
+    run_case(/*old_port=*/7203, /*new_port=*/7203);   // same-port slot reuse
+}
+
+TEST(syn_parker_force_drain_skips_unpublished_slot) {
+    auto pt = std::make_unique<PortTracker>();
+    clew::syn_parker parker(*pt, /*watchdog_ms=*/20, /*pool_size=*/32);
+
+    std::vector<slot_state> sent;
+    parker.test_set_sender([&](const uint8_t*, UINT, const WINDIVERT_ADDRESS*, slot_state d) {
+        sent.push_back(d);
+        return true;
+    });
+
+    uint8_t pkt[32] = {0x45, 0x00, 0x00, 0x20};
+    WINDIVERT_ADDRESS addr{};
+    addr.Timestamp = 3'000'000;
+
+    std::promise<void> entered_alloc;
+    std::promise<void> allow_publish;
+    auto entered_f = entered_alloc.get_future();
+    auto allow_f   = allow_publish.get_future().share();
+
+    parker.test_set_pool_hint(0);
+    parker.test_set_after_alloc_hook([&](uint32_t idx, uint16_t port) {
+        if (idx == 0 && port == 7301) {
+            entered_alloc.set_value();
+            allow_f.wait();
+        }
+    });
+
+    clew::parked_ref ref{NO_POOL_IDX, 0};
+    std::thread worker([&] {
+        ref = parker.park(pkt, sizeof(pkt), addr, 7301);
+    });
+
+    entered_f.wait();
+
+    // Shutdown force drain must still skip unpublished slots (park_qpc == 0)
+    parker.test_sweep(/*force=*/true);
+    ASSERT_EQ(parker.snapshot().released_by_drain, 0u);
+    ASSERT_EQ(parker.snapshot().released_by_watchdog, 0u);
+    ASSERT_EQ(parker.snapshot().gen_mismatch, 0u);
+    ASSERT_EQ(parker.snapshot().pool_in_use, 1u);
+    ASSERT_TRUE(sent.empty());
+
+    allow_publish.set_value();
+    worker.join();
+    parker.test_set_after_alloc_hook(nullptr);
+
+    // Once published and parked in tracker, force drain releases it as abandoned
+    ASSERT_EQ(ref.idx, 0u);
+    ASSERT_TRUE(pt->try_park(7301, pt->load(7301).word, ref.gen, ref.idx));
+    parker.test_sweep(/*force=*/true);
+
+    const auto snap = parker.snapshot();
+    ASSERT_EQ(snap.released_by_drain, 1u);
+    ASSERT_EQ(snap.released_by_watchdog, 0u);
+    ASSERT_EQ(snap.gen_mismatch, 0u);
+    ASSERT_EQ(snap.pool_in_use, 0u);
+    ASSERT_TRUE(pt->state(7301) == slot_state::abandoned);
+    ASSERT_EQ(sent.size(), 1u);
+    ASSERT_TRUE(sent[0] == slot_state::abandoned);
+}
+
+TEST(syn_parker_generation_wraps_24bit_to_one) {
+    ASSERT_EQ(clew::syn_parker::next_pool_generation(1u), 2u);
+    ASSERT_EQ(clew::syn_parker::next_pool_generation(0xFFFFFEu), 0xFFFFFFu);
+    ASSERT_EQ(clew::syn_parker::next_pool_generation(0xFFFFFFu), 1u);
+
+    auto pt = std::make_unique<PortTracker>();
+    clew::syn_parker parker(*pt, /*watchdog_ms=*/20, /*pool_size=*/32);
+
+    std::vector<slot_state> sent;
+    parker.test_set_sender([&](const uint8_t*, UINT, const WINDIVERT_ADDRESS*, slot_state d) {
+        sent.push_back(d);
+        return true;
+    });
+
+    uint8_t pkt[32] = {0x45, 0x00, 0x00, 0x20};
+    WINDIVERT_ADDRESS addr{};
+    addr.Timestamp = 4'000'000;
+
+    // Boundary generation 0xFFFFFF must round-trip through PortTracker and release cleanly
+    parker.test_set_slot_gen(0, 0xFFFFFFu);
+    parker.test_set_pool_hint(0);
+    auto r1 = parker.park(pkt, sizeof(pkt), addr, 7401);
+    ASSERT_EQ(r1.idx, 0u);
+    ASSERT_EQ(r1.gen, 0xFFFFFFu);
+    ASSERT_TRUE(pt->try_park(7401, pt->load(7401).word, r1.gen, r1.idx));
+    ASSERT_EQ(clew::word_gen(pt->load(7401).word), 0xFFFFFFu);
+
+    auto pub = pt->publish(7401, slot_state::proxied, make_entry(0x03030303, 443, 0), addr.Timestamp - 10);
+    ASSERT_TRUE(pub.outcome == publish_outcome::released_parked);
+    ASSERT_EQ(pub.parked.gen, 0xFFFFFFu);
+    parker.release(pub.parked, 7401, slot_state::proxied);
+    parker.test_drain_queue();
+
+    ASSERT_EQ(parker.snapshot().released_by_decision, 1u);
+    ASSERT_EQ(parker.snapshot().gen_mismatch, 0u);
+    ASSERT_EQ(parker.snapshot().pool_in_use, 0u);
+
+    // Next allocation on slot 0 must wrap from 0xFFFFFF -> 1 (never 0 or 0x01000000)
+    parker.test_set_pool_hint(0);
+    auto r2 = parker.park(pkt, sizeof(pkt), addr, 7402);
+    ASSERT_EQ(r2.idx, 0u);
+    ASSERT_EQ(r2.gen, 1u);
+    ASSERT_TRUE(pt->try_park(7402, pt->load(7402).word, r2.gen, r2.idx));
+    ASSERT_EQ(clew::word_gen(pt->load(7402).word), 1u);
+
+    // Watchdog release on wrapped generation 1 must also match cleanly
+    parker.test_backdate_slot_qpc(0, 100);
+    parker.test_sweep(/*force=*/false);
+
+    const auto snap = parker.snapshot();
+    ASSERT_EQ(snap.released_by_watchdog, 1u);
+    ASSERT_EQ(snap.gen_mismatch, 0u);
+    ASSERT_EQ(snap.pool_in_use, 0u);
+    ASSERT_TRUE(pt->state(7402) == slot_state::abandoned);
+    ASSERT_EQ(sent.size(), 2u);
+    ASSERT_TRUE(sent[0] == slot_state::proxied);
+    ASSERT_TRUE(sent[1] == slot_state::abandoned);
+}
+
+TEST(syn_parker_decision_vs_watchdog_cas_single_releaser) {
+    auto pt = std::make_unique<PortTracker>();
+    clew::syn_parker parker(*pt, /*watchdog_ms=*/20, /*pool_size=*/32);
+
+    std::mutex sent_mu;
+    std::vector<slot_state> round_sent;
+    parker.test_set_sender([&](const uint8_t*, UINT, const WINDIVERT_ADDRESS*, slot_state d) {
+        std::lock_guard<std::mutex> lk(sent_mu);
+        round_sent.push_back(d);
+        return true;
+    });
+
+    uint8_t pkt[32] = {0x45, 0x00, 0x00, 0x20};
+
+    // Baseline: normal aged watchdog release pins abandoned and rejects late proxied decision
+    {
+        WINDIVERT_ADDRESS addr{};
+        addr.Timestamp = 5'000'000;
+        auto ref = parker.park(pkt, sizeof(pkt), addr, 7500);
+        ASSERT_TRUE(ref.idx != NO_POOL_IDX);
+        ASSERT_TRUE(pt->try_park(7500, pt->load(7500).word, ref.gen, ref.idx));
+        parker.test_backdate_slot_qpc(ref.idx, 100);
+        parker.test_sweep(/*force=*/false);
+
+        ASSERT_EQ(round_sent.size(), 1u);
+        ASSERT_TRUE(round_sent[0] == slot_state::abandoned);
+        ASSERT_TRUE(pt->state(7500) == slot_state::abandoned);
+        ASSERT_EQ(parker.snapshot().released_by_watchdog, 1u);
+        ASSERT_EQ(parker.snapshot().pool_in_use, 0u);
+
+        auto late = pt->publish(7500, slot_state::proxied, make_entry(0x04040404, 443, 0), addr.Timestamp - 10);
+        ASSERT_TRUE(late.outcome == publish_outcome::late_rejected);
+    }
+
+    // Concurrent CAS contention between strand publish() and injector sweep()
+    constexpr int kRounds = 200;
+    uint64_t decision_wins = 0;
+    uint64_t watchdog_wins = 0;
+
+    for (int r = 0; r < kRounds; ++r) {
+        round_sent.clear();
+        const uint16_t port = static_cast<uint16_t>(7501 + r);
+        WINDIVERT_ADDRESS addr{};
+        addr.Timestamp = 5'100'000 + r * 1000;
+
+        auto ref = parker.park(pkt, sizeof(pkt), addr, port);
+        ASSERT_TRUE(ref.idx != NO_POOL_IDX);
+        ASSERT_TRUE(pt->try_park(port, pt->load(port).word, ref.gen, ref.idx));
+        parker.test_backdate_slot_qpc(ref.idx, 100);
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        clew::publish_result pub_res{publish_outcome::stored};
+
+        std::thread strand_t([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+            pub_res = pt->publish(port, slot_state::proxied, make_entry(0x05050505, 443, 0), addr.Timestamp - 10);
+            if (pub_res.outcome == publish_outcome::released_parked) {
+                parker.release(pub_res.parked, port, slot_state::proxied);
+            }
+        });
+
+        std::thread sweep_t([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+            parker.test_sweep(/*force=*/false);
+        });
+
+        while (ready.load(std::memory_order_acquire) < 2) {}
+        go.store(true, std::memory_order_release);
+        strand_t.join();
+        sweep_t.join();
+
+        // Drain queued decision release on injector side (mirrors injector_loop)
+        parker.test_drain_queue();
+
+        ASSERT_EQ(round_sent.size(), 1u);
+        if (pub_res.outcome == publish_outcome::released_parked) {
+            ASSERT_TRUE(round_sent[0] == slot_state::proxied);
+            ASSERT_TRUE(pt->state(port) == slot_state::proxied);
+            ++decision_wins;
+        } else {
+            ASSERT_TRUE(pub_res.outcome == publish_outcome::late_rejected);
+            ASSERT_TRUE(round_sent[0] == slot_state::abandoned);
+            ASSERT_TRUE(pt->state(port) == slot_state::abandoned);
+            ++watchdog_wins;
+        }
+        ASSERT_EQ(parker.snapshot().pool_in_use, 0u);
+        ASSERT_EQ(parker.snapshot().gen_mismatch, 0u);
+    }
+
+    const auto snap = parker.snapshot();
+    ASSERT_EQ(decision_wins + watchdog_wins, static_cast<uint64_t>(kRounds));
+    ASSERT_EQ(snap.released_by_decision, decision_wins);
+    ASSERT_EQ(snap.released_by_watchdog, 1u + watchdog_wins);
+    ASSERT_EQ(snap.gen_mismatch, 0u);
+    ASSERT_EQ(snap.send_failures, 0u);
+    ASSERT_EQ(snap.pool_in_use, 0u);
 }
 
 // A PID recycled before its ETW STOP arrives: the rule engine still holds the

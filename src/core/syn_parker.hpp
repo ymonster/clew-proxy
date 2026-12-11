@@ -42,6 +42,9 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#ifdef CLEW_TEST_HOOKS
+#include <functional>
+#endif
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -108,8 +111,13 @@ public:
     static constexpr size_t   MAX_PACKET = 2048;   // any SYN fits (TFO data <= MSS, never LSO-coalesced)
     static constexpr uint32_t MIN_POOL   = 32;
     static constexpr uint32_t MAX_POOL   = 4096;
+    static constexpr uint32_t MAX_POOL_GEN = 0xFFFFFFu;   // 24-bit generation packed in PortTracker::word
     static constexpr int      MIN_WATCHDOG_MS = 5;
     static constexpr int      MAX_WATCHDOG_MS = 50;
+
+    static constexpr uint32_t next_pool_generation(uint32_t generation) {
+        return generation >= MAX_POOL_GEN ? 1u : generation + 1u;
+    }
 
     syn_parker(PortTracker& tracker, int watchdog_ms, uint32_t pool_size)
         : tracker_(tracker)
@@ -171,13 +179,19 @@ public:
         const uint32_t idx = alloc();
         if (idx == NO_POOL_IDX) return {NO_POOL_IDX, 0};
         pool_entry& e = pool_[idx];
+        const uint32_t gen = e.gen.load(std::memory_order_acquire);
+#ifdef CLEW_TEST_HOOKS
+        if (hook_after_alloc_before_publish_) hook_after_alloc_before_publish_(idx, port);
+#endif
         std::memcpy(e.pkt, pkt, len);
-        e.len           = len;
-        e.addr          = addr;
-        e.port          = port;
-        e.syn_kernel_ts = addr.Timestamp;
-        e.park_qpc      = now_qpc();
-        return {idx, e.gen.load(std::memory_order_acquire)};
+        e.len  = len;
+        e.addr = addr;
+        e.port.store(port, std::memory_order_relaxed);
+        e.syn_kernel_ts.store(addr.Timestamp, std::memory_order_relaxed);
+        // Release-store a non-zero timestamp last so sweep() never inspects
+        // stale or half-initialized metadata on a freshly allocated slot.
+        e.park_qpc.store(now_qpc_nonzero(), std::memory_order_release);
+        return {idx, gen};
     }
 
     // Return a slot without sending (park CAS lost, or CLOSE while pending).
@@ -236,16 +250,37 @@ public:
         return c;
     }
 
+#ifdef CLEW_TEST_HOOKS
+    using test_park_hook  = std::function<void(uint32_t idx, uint16_t port)>;
+    using test_sweep_hook = std::function<void(uint32_t idx, uint32_t gen)>;
+    using test_send_fn    = std::function<bool(const uint8_t* pkt, UINT len,
+                                               const WINDIVERT_ADDRESS* addr,
+                                               slot_state decision)>;
+
+    void test_set_after_alloc_hook(test_park_hook h)  { hook_after_alloc_before_publish_ = std::move(h); }
+    void test_set_after_age_hook(test_sweep_hook h)   { hook_after_age_before_read_ = std::move(h); }
+    void test_set_sender(test_send_fn fn)             { test_sender_ = std::move(fn); }
+    void test_sweep(bool force)                       { sweep(force); }
+    void test_drain_queue()                           { drain_queue(); }
+    void test_set_pool_hint(uint32_t idx)             { pool_hint_.store(idx, std::memory_order_relaxed); }
+    void test_set_slot_gen(uint32_t idx, uint32_t g)  { pool_[idx].gen.store(g, std::memory_order_release); }
+    void test_backdate_slot_qpc(uint32_t idx, int64_t delta_ms) {
+        const int64_t cur  = pool_[idx].park_qpc.load(std::memory_order_acquire);
+        const int64_t back = cur - tracker_.ms_to_ticks(delta_ms);
+        pool_[idx].park_qpc.store(back > 0 ? back : 1, std::memory_order_release);
+    }
+#endif
+
 private:
     struct pool_entry {
         std::atomic<bool>     in_use{false};
-        std::atomic<uint32_t> gen{1};        // bumped on every free; 0 is never live
-        int64_t               park_qpc = 0;
-        int64_t               syn_kernel_ts = 0;
-        uint16_t              port = 0;
-        UINT                  len = 0;
-        WINDIVERT_ADDRESS     addr{};
-        uint8_t               pkt[MAX_PACKET];
+        std::atomic<uint32_t> gen{1};              // [1, 0xFFFFFF], bumped on every free; 0 is never live
+        std::atomic<int64_t>  park_qpc{0};         // 0 while unpublished; release-stored last by park()
+        std::atomic<int64_t>  syn_kernel_ts{0};    // written relaxed before park_qpc release; read under gen check
+        std::atomic<uint16_t> port{0};             // written relaxed before park_qpc release; read under gen check
+        UINT                  len = 0;             // read only by CAS winner in release_parked()
+        WINDIVERT_ADDRESS     addr{};              // read only by CAS winner in release_parked()
+        uint8_t               pkt[MAX_PACKET];     // read only by CAS winner in release_parked()
     };
 
     struct release_req {
@@ -280,6 +315,12 @@ private:
                           cas_lost_to_decision_{0}, pool_exhausted_{0}, oversize_{0},
                           gen_mismatch_{0}, send_failures_{0}, park_us_max_{0}, park_us_sum_{0};
 
+#ifdef CLEW_TEST_HOOKS
+    test_park_hook  hook_after_alloc_before_publish_;
+    test_sweep_hook hook_after_age_before_read_;
+    test_send_fn    test_sender_;
+#endif
+
     static void bump(std::atomic<uint64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); }
 
     static int64_t now_qpc() {
@@ -288,8 +329,14 @@ private:
         return t.QuadPart;
     }
 
+    static int64_t now_qpc_nonzero() {
+        const int64_t t = now_qpc();
+        return t > 0 ? t : 1;
+    }
+
     uint64_t ticks_to_us(int64_t ticks) const {
-        return static_cast<uint64_t>(ticks * 1'000'000 / tracker_.qpc_frequency());
+        if (ticks <= 0) return 0;
+        return static_cast<uint64_t>(ticks) * 1'000'000 / static_cast<uint64_t>(tracker_.qpc_frequency());
     }
 
     // ---- pool --------------------------------------------------------------
@@ -303,6 +350,7 @@ private:
             if (pool_[i].in_use.compare_exchange_strong(expected, true,
                                                         std::memory_order_acq_rel,
                                                         std::memory_order_relaxed)) {
+                pool_[i].park_qpc.store(0, std::memory_order_relaxed);
                 const int32_t used = pool_in_use_.fetch_add(1, std::memory_order_relaxed) + 1;
                 int32_t peak = pool_peak_.load(std::memory_order_relaxed);
                 while (used > peak &&
@@ -315,7 +363,16 @@ private:
 
     void free(uint32_t idx) {
         pool_entry& e = pool_[idx];
-        e.gen.fetch_add(1, std::memory_order_acq_rel);   // bump before releasing: the next owner sees a new gen
+        e.park_qpc.store(0, std::memory_order_relaxed);   // unpublish before bumping gen and releasing slot
+        uint32_t cur = e.gen.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint32_t next = next_pool_generation(cur);
+            if (e.gen.compare_exchange_weak(cur, next,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+                break;
+            }
+        }
         e.in_use.store(false, std::memory_order_release);
         pool_in_use_.fetch_sub(1, std::memory_order_relaxed);
     }
@@ -370,7 +427,8 @@ private:
             }
         }
 
-        // Release path 4: shutdown drain. Nothing may stay parked.
+        // Release path 4: shutdown drain. Every published slot still matching
+        // its generation is drained; unpublished slots (park_qpc == 0) are skipped.
         drain_queue();
         sweep(/*force=*/true);
         if (timer) CloseHandle(timer);
@@ -389,25 +447,39 @@ private:
         }
     }
 
-    // Watchdog: every pool entry older than T whose slot still says
-    // pending(idx == this entry) is pinned abandoned and sent unchanged.
+    // Watchdog: every published pool entry older than T whose tracker slot still
+    // matches pending(gen == this snapshot, idx == this entry) is pinned
+    // abandoned and sent unchanged.
     void sweep(bool force) {
         const int64_t now = now_qpc();
         for (uint32_t i = 0; i < pool_size_; ++i) {
             pool_entry& e = pool_[i];
             if (!e.in_use.load(std::memory_order_acquire)) continue;
-            if (!force && now - e.park_qpc < watchdog_ticks_) continue;
+            const uint32_t gen1 = e.gen.load(std::memory_order_acquire);
+            const int64_t  pq   = e.park_qpc.load(std::memory_order_acquire);
+            if (pq == 0) continue;   // unpublished slot: skip even during shutdown force drain
+            if (!force && now - pq < watchdog_ticks_) continue;
 
-            const auto v = tracker_.load(e.port);
-            if (v.state() != slot_state::pending || word_idx(v.word) != i) continue;   // not (or no longer) ours
-            const uint32_t gen = word_gen(v.word);
-            if (!tracker_.pin_abandoned(e.port, v.word, e.syn_kernel_ts)) continue;   // decision won the race
+#ifdef CLEW_TEST_HOOKS
+            if (hook_after_age_before_read_) hook_after_age_before_read_(i, gen1);
+#endif
+            const uint16_t port   = e.port.load(std::memory_order_relaxed);
+            const int64_t  syn_ts = e.syn_kernel_ts.load(std::memory_order_relaxed);
+            if (e.gen.load(std::memory_order_acquire) != gen1) continue;   // slot freed/reused since snapshot
+
+            const auto v = tracker_.load(port);
+            if (v.state() != slot_state::pending
+                || word_idx(v.word) != i
+                || word_gen(v.word) != gen1) {
+                continue;   // not (or no longer) this generation
+            }
+            if (!tracker_.pin_abandoned(port, v.word, syn_ts)) continue;   // decision won the race
 
             if (!force) {
                 PC_LOG_DEBUG("[SYN-PARK] watchdog released port={} after {}us",
-                             e.port, ticks_to_us(now - e.park_qpc));
+                             port, ticks_to_us(now - pq));
             }
-            release_parked(i, gen, slot_state::abandoned,
+            release_parked(i, gen1, slot_state::abandoned,
                            force ? released_by_drain_ : released_by_watchdog_);
         }
     }
@@ -426,7 +498,7 @@ private:
         uint8_t           pkt[MAX_PACKET];
         WINDIVERT_ADDRESS addr = e.addr;
         const UINT        len  = e.len;
-        const int64_t     park = e.park_qpc;
+        const int64_t     park = e.park_qpc.load(std::memory_order_acquire);
         std::memcpy(pkt, e.pkt, len);
         free(idx);
 
@@ -439,6 +511,12 @@ private:
                    !park_us_max_.compare_exchange_weak(mx, park_us, std::memory_order_relaxed)) {}
         }
 
+#ifdef CLEW_TEST_HOOKS
+        if (test_sender_) {
+            if (!test_sender_(pkt, len, &addr, decision)) bump(send_failures_);
+            return;
+        }
+#endif
         bool ok;
         if (decision == slot_state::proxied) {
             ok = reflect_outbound_packet(handle_, pkt, len, &addr, redirect_port_);
