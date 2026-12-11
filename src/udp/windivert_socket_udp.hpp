@@ -1,12 +1,5 @@
 #pragma once
 
-// WinDivert SOCKET layer for UDP: SNIFF + RECV_ONLY mode.
-// Observes UDP bind() and connect() events, writes matching entries
-// to UdpPortTracker for UDP NETWORK layer to intercept.
-//
-// Independent from TCP SOCKET layer — separate handle, filter, tracker.
-// Same IOCP/blocking fallback pattern as TCP version.
-
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -17,74 +10,83 @@
 #define ASIO_STANDALONE
 #include <asio.hpp>
 
-#include <cstdio>
-#include <cstring>
-#include <format>
 #include <atomic>
+#include <format>
 #include <functional>
-#include "core/log.hpp"
 
+#include "core/log.hpp"
 #include "process/flat_tree.hpp"
 #include "rules/rule_engine_v3.hpp"
+#include "udp/socks5_udp_manager.hpp"
+#include "udp/udp_packet_parker.hpp"
 #include "udp/udp_port_tracker.hpp"
+#include "udp/udp_session_table.hpp"
 
 namespace clew {
 
+struct udp_socket_counters {
+    uint64_t events = 0;
+    uint64_t closes = 0;
+    uint64_t proxied_decisions = 0;
+    uint64_t direct_decisions = 0;
+    uint64_t self_direct = 0;
+    uint64_t pid4_echo_ignored = 0;
+    uint64_t pid4_connect_ignored = 0;
+    uint64_t late_rejected_proxied = 0;
+    uint64_t close_while_pending = 0;
+};
+
 class windivert_socket_udp {
 public:
-    // resolve_unknown_pid: see windivert_socket. Same fallback, same contract.
     windivert_socket_udp(asio::io_context& ioc,
                          asio::strand<asio::io_context::executor_type>& strand,
                          flat_tree& tree,
                          rule_engine_v3& rules,
                          UdpPortTracker& tracker,
-                         std::function<bool(DWORD)> resolve_unknown_pid)
+                         UdpSessionTable& session_table,
+                         Socks5UdpManager& session_manager,
+                         std::function<bool(DWORD)> resolve_unknown_pid,
+                         UdpPacketParker* parker = nullptr)
         : ioc_(ioc)
         , strand_(strand)
         , tree_(tree)
         , rules_(rules)
         , tracker_(tracker)
+        , session_table_(session_table)
+        , session_manager_(session_manager)
         , resolve_unknown_pid_(std::move(resolve_unknown_pid))
-    {}
+        , parker_(parker) {}
 
     ~windivert_socket_udp() { close(); }
 
     bool open() {
-        DWORD self_pid = GetCurrentProcessId();
-
-        auto filter = std::format(
-            "udp and !loopback and processId != {}",
-            self_pid);
-
+        const auto filter = parker_
+            ? std::string("udp and !loopback")
+            : std::format("udp and !loopback and processId != {}", GetCurrentProcessId());
         handle_ = WinDivertOpen(filter.c_str(), WINDIVERT_LAYER_SOCKET, 0,
                                 WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
-
         if (handle_ == INVALID_HANDLE_VALUE) {
             PC_LOG_ERROR("[WD-SOCKET-UDP] Open failed: {}", GetLastError());
             return false;
         }
 
-        // Register with Asio IOCP
         std::error_code ec;
         asio::use_service<asio::detail::win_iocp_io_context>(ioc_)
             .register_handle(handle_, ec);
-
         if (ec) {
             PC_LOG_WARN("[WD-SOCKET-UDP] IOCP register failed: {}, using blocking fallback",
-                         ec.message());
+                        ec.message());
             use_iocp_ = false;
         } else {
             use_iocp_ = true;
         }
-
         PC_LOG_INFO("[WD-SOCKET-UDP] Opened (SNIFF+RECV_ONLY, IOCP={})", use_iocp_);
         return true;
     }
 
     void start() {
         if (handle_ == INVALID_HANDLE_VALUE) return;
-        running_ = true;
-
+        running_.store(true, std::memory_order_release);
         if (use_iocp_) {
             async_recv();
         } else {
@@ -93,19 +95,28 @@ public:
     }
 
     void close() {
-        if (closed_) return;
-        closed_ = true;
-        running_ = false;
+        if (closed_.exchange(true)) return;
+        running_.store(false, std::memory_order_release);
         if (handle_ != INVALID_HANDLE_VALUE) {
             WinDivertClose(handle_);
             handle_ = INVALID_HANDLE_VALUE;
         }
         if (blocking_thread_.joinable()) blocking_thread_.join();
-        PC_LOG_INFO("[WD-SOCKET-UDP] Closed (events={}, matches={})", event_count_, match_count_);
+        PC_LOG_INFO("[WD-SOCKET-UDP] Closed (events={}, matches={})",
+                    event_count_.load(), match_count_.load());
     }
 
     uint64_t event_count() const { return event_count_; }
     uint64_t match_count() const { return match_count_; }
+
+    udp_socket_counters snapshot() const {
+        return {
+            event_count_.load(), close_count_.load(), match_count_.load(),
+            direct_count_.load(), self_direct_count_.load(),
+            pid4_echo_count_.load(), pid4_connect_count_.load(),
+            late_rejected_proxied_count_.load(), close_while_pending_count_.load(),
+        };
+    }
 
 private:
     asio::io_context& ioc_;
@@ -113,136 +124,228 @@ private:
     flat_tree& tree_;
     rule_engine_v3& rules_;
     UdpPortTracker& tracker_;
+    UdpSessionTable& session_table_;
+    Socks5UdpManager& session_manager_;
     std::function<bool(DWORD)> resolve_unknown_pid_;
+    UdpPacketParker* parker_;
+    const DWORD self_pid_{GetCurrentProcessId()};
 
     HANDLE handle_{INVALID_HANDLE_VALUE};
     bool use_iocp_{true};
-    bool closed_{false};
+    std::atomic<bool> closed_{false};
     std::atomic<bool> running_{false};
     std::jthread blocking_thread_;
-
     WINDIVERT_ADDRESS addr_{};
     UINT addr_len_{sizeof(WINDIVERT_ADDRESS)};
-
-    uint64_t event_count_{0};
-    uint64_t match_count_{0};
-
-    // ---- Asio IOCP async path ----
+    std::atomic<uint64_t> event_count_{0};
+    std::atomic<uint64_t> close_count_{0};
+    std::atomic<uint64_t> match_count_{0};
+    std::atomic<uint64_t> direct_count_{0};
+    std::atomic<uint64_t> self_direct_count_{0};
+    std::atomic<uint64_t> pid4_echo_count_{0};
+    std::atomic<uint64_t> pid4_connect_count_{0};
+    std::atomic<uint64_t> late_rejected_proxied_count_{0};
+    std::atomic<uint64_t> close_while_pending_count_{0};
 
     void async_recv() {
-        if (!running_) return;
-
-        asio::windows::overlapped_ptr op{
+        if (!running_.load(std::memory_order_acquire)) return;
+        asio::windows::overlapped_ptr operation{
             strand_,
             [this](std::error_code ec, std::size_t) {
-                if (!ec && running_) {
+                if (!ec && running_.load(std::memory_order_acquire)) {
                     on_socket_event(addr_);
                     async_recv();
                 }
-            }
-        };
+            }};
 
-        BOOL ok = WinDivertRecvEx(
+        const BOOL ok = WinDivertRecvEx(
             handle_, nullptr, 0, nullptr, 0,
-            &addr_, &addr_len_, op.get());
-
-        DWORD err = GetLastError();
-        if (!ok && err == ERROR_IO_PENDING) {
-            op.release();
+            &addr_, &addr_len_, operation.get());
+        const DWORD error = GetLastError();
+        if (!ok && error == ERROR_IO_PENDING) {
+            operation.release();
         } else if (ok) {
-            op.complete(std::error_code{}, 0);
-        } else {
-            if (running_)
-                PC_LOG_ERROR("[WD-SOCKET-UDP] RecvEx error: {}", err);
+            operation.complete(std::error_code{}, 0);
+        } else if (running_.load(std::memory_order_acquire)) {
+            PC_LOG_ERROR("[WD-SOCKET-UDP] RecvEx error: {}", error);
         }
     }
-
-    // ---- Blocking fallback path ----
 
     void blocking_recv_loop() {
-        WINDIVERT_ADDRESS addr;
-        while (running_) {
-            UINT recv_len = 0;
-            if (!WinDivertRecv(handle_, nullptr, 0, &recv_len, &addr)) {
-                DWORD err = GetLastError();
-                if (err == ERROR_NO_DATA || err == ERROR_INVALID_HANDLE) break;
+        WINDIVERT_ADDRESS address;
+        while (running_.load(std::memory_order_acquire)) {
+            UINT received = 0;
+            if (!WinDivertRecv(handle_, nullptr, 0, &received, &address)) {
+                const auto error = GetLastError();
+                if (error == ERROR_NO_DATA || error == ERROR_INVALID_HANDLE) break;
                 continue;
             }
-            asio::post(strand_, [this, addr]() {
-                on_socket_event(addr);
-            });
+            asio::post(strand_, [this, address]() { on_socket_event(address); });
         }
     }
 
-    // ---- Event handler (runs on strand) ----
+    void retire(const UdpTrackerEntry& old, uint16_t port) {
+        if (old.bind_gen == 0) return;
+        session_table_.invalidate_gen(port, old.bind_gen);
+        session_manager_.remove_if_owner(
+            port, old.pid, old.endpoint_id, old.bind_gen);
+    }
 
-    void on_socket_event(const WINDIVERT_ADDRESS& addr) {
-        // Accept both BIND and CONNECT for UDP
-        if (addr.Event != WINDIVERT_EVENT_SOCKET_BIND &&
-            addr.Event != WINDIVERT_EVENT_SOCKET_CONNECT) {
-            // Handle CLOSE: clear tracker entry
-            if (addr.Event == WINDIVERT_EVENT_SOCKET_CLOSE) {
-                uint16_t port = static_cast<uint16_t>(addr.Socket.LocalPort);
-                tracker_.clear(port);
+    void clear_slot(uint16_t port, uint32_t pid, uint64_t endpoint_id, bool new_bind) {
+        std::optional<UdpTrackerEntry> old;
+        if (new_bind) {
+            old = tracker_.get(port);
+            tracker_.clear(port);
+        } else {
+            old = tracker_.clear_if_identity(port, pid, endpoint_id);
+        }
+        if (old) retire(*old, port);
+    }
+
+    uint64_t publish(uint16_t port, uint32_t pid, uint64_t endpoint_id,
+                     udp_slot_state decision, const UdpTrackerEntry& tracked,
+                     int64_t timestamp, bool new_bind) {
+        if (!parker_ && decision == udp_slot_state::direct) {
+            clear_slot(port, pid, endpoint_id, new_bind);
+            return 1;
+        }
+
+        const auto result = parker_
+            ? parker_->publish(port, decision, tracked, timestamp)
+            : tracker_.publish(port, decision, tracked, timestamp);
+        if (result.outcome == udp_publish_outcome::late_rejected) {
+            if (decision == udp_slot_state::proxied) {
+                late_rejected_proxied_count_.fetch_add(1, std::memory_order_relaxed);
+                PC_LOG_INFO("[WD-SOCKET-UDP] Late proxied decision rejected: PID={} "
+                            "port={} endpoint={}; datagram already released direct",
+                            pid, port, endpoint_id);
+            }
+            return 0;
+        }
+
+        if (decision == udp_slot_state::proxied && result.generation > 1) {
+            session_table_.invalidate_gen(port, result.generation - 1);
+        }
+        if (result.old_proxied) retire(*result.old_proxied, port);
+        return result.generation;
+    }
+
+    void on_close(const WINDIVERT_ADDRESS& address, uint16_t port,
+                  uint32_t pid, uint64_t endpoint_id) {
+        close_count_.fetch_add(1, std::memory_order_relaxed);
+        const auto result = parker_
+            ? parker_->close(port, pid, endpoint_id, address.Timestamp)
+            : tracker_.on_close(port, pid, endpoint_id, address.Timestamp);
+        if (result.close_while_pending) {
+            close_while_pending_count_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (result.old) retire(*result.old, port);
+    }
+
+public:
+    void on_socket_event(const WINDIVERT_ADDRESS& address) {
+        const auto port = static_cast<uint16_t>(address.Socket.LocalPort);
+        const auto pid = address.Socket.ProcessId;
+        const auto endpoint_id = static_cast<uint64_t>(address.Socket.EndpointId);
+
+        if (address.Event == WINDIVERT_EVENT_SOCKET_CLOSE) {
+            on_close(address, port, pid, endpoint_id);
+            return;
+        }
+        if (address.Event != WINDIVERT_EVENT_SOCKET_BIND &&
+            address.Event != WINDIVERT_EVENT_SOCKET_CONNECT) {
+            return;
+        }
+
+        const bool is_connect = address.Event == WINDIVERT_EVENT_SOCKET_CONNECT;
+        const bool new_bind = !is_connect;
+        event_count_.fetch_add(1, std::memory_order_relaxed);
+        if (pid == 4 && is_connect) {
+            pid4_connect_count_.fetch_add(1, std::memory_order_relaxed);
+            const auto state = tracker_.state(port);
+            if (state == udp_slot_state::proxied || state == udp_slot_state::direct) {
+                if (auto current = tracker_.get(port); current && current->pid != 4) {
+                    pid4_echo_count_.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             return;
         }
 
-        event_count_++;
+        UdpTrackerEntry tracked{};
+        tracked.pid = pid;
+        tracked.endpoint_id = endpoint_id;
 
-        const DWORD pid = addr.Socket.ProcessId;
-        const uint16_t src_port = static_cast<uint16_t>(addr.Socket.LocalPort);
-        const bool is_connect = (addr.Event == WINDIVERT_EVENT_SOCKET_CONNECT);
-
-        // Resolve before the rule gate, not after: should_proxy_protocol looks
-        // the PID up in the tree itself and answers false for anything it
-        // doesn't know, so a process younger than the ETW ProcessStart latency
-        // would be dropped here before ever reaching the lookup below. Called
-        // for known PIDs too: it verifies the entry against the live PSN, so
-        // a PID recycled before its ETW STOP arrived is re-resolved.
-        if (resolve_unknown_pid_ && !resolve_unknown_pid_(pid)) return;
-
-        // Check if this PID should be proxied for UDP protocol
-        if (!rules_.should_proxy_protocol(tree_, pid, "udp")) return;
-
-        // Lookup group_id from flat_tree
-        uint32_t idx = tree_.find_by_pid(pid);
-        if (idx == INVALID_IDX) return;
-        const auto& entry = tree_.at(idx);
-
-        if (is_connect) {
-            // A connected socket has one fixed destination, so the exclude
-            // decision can be made once here instead of on every packet. When
-            // it is excluded the slot goes away and the traffic never enters
-            // the reflect/relay path at all.
-            const uint32_t dest_ip = addr.Socket.RemoteAddr[0];
-            const auto reason = rules_.ip_exclude_reason(tree_, pid, dest_ip);
-            if (reason != IpExcludeReason::none) {
-                tracker_.clear(src_port);
-                PC_LOG_DEBUG("[WD-SOCKET-UDP] Direct PID={} port={} -> {}:{} reason={}",
-                              pid, src_port, CidrRange::uint_to_ip(dest_ip),
-                              static_cast<uint16_t>(addr.Socket.RemotePort),
-                              ip_exclude_reason_name(reason));
-                return;
-            }
-            // BIND already published this slot and CONNECT carries nothing new
-            // to store. Writing it again would overwrite an entry the NETWORK
-            // workers are likely already reading.
-            if (tracker_.is_active(src_port)) return;
+        if (pid == 4) {
+            direct_count_.fetch_add(1, std::memory_order_relaxed);
+            publish(port, pid, endpoint_id, udp_slot_state::direct,
+                    tracked, address.Timestamp, new_bind);
+            return;
+        }
+        if (pid == self_pid_) {
+            self_direct_count_.fetch_add(1, std::memory_order_relaxed);
+            direct_count_.fetch_add(1, std::memory_order_relaxed);
+            publish(port, pid, endpoint_id, udp_slot_state::direct,
+                    tracked, address.Timestamp, new_bind);
+            return;
         }
 
-        // Write to UdpPortTracker (release semantics for NETWORK workers)
-        UdpTrackerEntry te{};
-        te.group_id = entry.group_id;
-        te.pid = pid;
-        te.policy_id = rules_.policy_id_for(tree_, pid);
+        if (resolve_unknown_pid_ && !resolve_unknown_pid_(pid)) {
+            direct_count_.fetch_add(1, std::memory_order_relaxed);
+            publish(port, pid, endpoint_id, udp_slot_state::direct,
+                    tracked, address.Timestamp, new_bind);
+            return;
+        }
+        if (!rules_.should_proxy_protocol(tree_, pid, "udp")) {
+            direct_count_.fetch_add(1, std::memory_order_relaxed);
+            publish(port, pid, endpoint_id, udp_slot_state::direct,
+                    tracked, address.Timestamp, new_bind);
+            return;
+        }
 
-        tracker_.put(src_port, te);
-        match_count_++;
+        const auto index = tree_.find_by_pid(pid);
+        if (index == INVALID_IDX) {
+            direct_count_.fetch_add(1, std::memory_order_relaxed);
+            publish(port, pid, endpoint_id, udp_slot_state::direct,
+                    tracked, address.Timestamp, new_bind);
+            return;
+        }
+        const auto& entry = tree_.at(index);
 
-        PC_LOG_DEBUG("[WD-SOCKET-UDP] Match PID={} port={} event={} group={} policy={}",
-                      pid, src_port, is_connect ? "CONNECT" : "BIND",
-                      te.group_id, te.policy_id);
+        if (is_connect) {
+            if (!address.IPv6) {
+                const auto destination = address.Socket.RemoteAddr[0];
+                const auto reason = rules_.ip_exclude_reason(tree_, pid, destination);
+                if (reason != IpExcludeReason::none) {
+                    direct_count_.fetch_add(1, std::memory_order_relaxed);
+                    publish(port, pid, endpoint_id, udp_slot_state::direct,
+                            tracked, address.Timestamp, new_bind);
+                    PC_LOG_DEBUG("[WD-SOCKET-UDP] Direct PID={} port={} -> {}:{} reason={}",
+                                 pid, port, CidrRange::uint_to_ip(destination),
+                                 static_cast<uint16_t>(address.Socket.RemotePort),
+                                 ip_exclude_reason_name(reason));
+                    return;
+                }
+            }
+            if (tracker_.state(port) == udp_slot_state::proxied) {
+                if (auto current = tracker_.get(port);
+                    current && current->pid == pid &&
+                    UdpPortTracker::endpoint_matches(current->endpoint_id, endpoint_id)) {
+                    return;
+                }
+            }
+        }
+
+        tracked.group_id = entry.group_id;
+        tracked.policy_id = rules_.policy_id_for(tree_, pid);
+        const auto generation = publish(port, pid, endpoint_id, udp_slot_state::proxied,
+                                        tracked, address.Timestamp, new_bind);
+        if (generation == 0) return;
+
+        match_count_.fetch_add(1, std::memory_order_relaxed);
+        PC_LOG_DEBUG("[WD-SOCKET-UDP] Match PID={} port={} endpoint={} gen={} event={} group={} policy={}",
+                     pid, port, endpoint_id, generation,
+                     is_connect ? "CONNECT" : "BIND",
+                     tracked.group_id, tracked.policy_id);
     }
 };
 

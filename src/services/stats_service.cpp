@@ -11,8 +11,10 @@
 
 namespace clew {
 
-stats_service::stats_service(strand_bound_manager& exec, std::function<nlohmann::json()> traffic)
-    : exec_(exec), traffic_(std::move(traffic)) {}
+stats_service::stats_service(strand_bound_manager& exec,
+                             std::function<nlohmann::json()> traffic,
+                             std::function<nlohmann::json()> udp_traffic)
+    : exec_(exec), traffic_(std::move(traffic)), udp_traffic_(std::move(udp_traffic)) {}
 
 nlohmann::json stats_service::get_stats() const {
     auto j = exec_.query([](const domain::process_tree_manager& m) -> nlohmann::json {
@@ -22,6 +24,7 @@ nlohmann::json stats_service::get_stats() const {
         return out;
     });
     if (traffic_) j["tcp_syn_parking"] = traffic_();
+    if (udp_traffic_) j["udp_packet_parking"] = udp_traffic_();
     return j;
 }
 

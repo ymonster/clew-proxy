@@ -43,7 +43,7 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
     , exec_(tree_mgr_, strand_)
     , dns_mgr_(ioc_, exe_relative("dns_state.json"))
     , acceptor_(ioc_, *port_tracker_, strand_, tcp_groups_)
-    , socks5_udp_mgr_(ioc_, udp_groups_)
+    , socks5_udp_mgr_(ioc_, udp_groups_, {}, &udp_session_table_)
     , projection_(tree_mgr_, strand_)
     , cfg_bridge_(cfg_store_)
     , config_svc_(cfg_store_)
@@ -52,7 +52,8 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
     , icon_svc_(icons_)
     , process_svc_(exec_)
     , rule_svc_(exec_, cfg_store_)
-    , stats_svc_(exec_, [this]() { return traffic_stats(); })
+    , stats_svc_(exec_, [this]() { return traffic_stats(); },
+                 [this]() { return udp_traffic_stats(); })
     , ctx_{
         .config      = config_svc_,
         .connections = connection_svc_,
@@ -101,6 +102,21 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
         }
     }
 
+    {
+        const auto& parking = config_.get_v2().udp_packet_parking;
+        if (parking.enabled) {
+            udp_parker_ = std::make_unique<UdpPacketParker>(
+                *udp_port_tracker_, parking.watchdog_ms,
+                static_cast<uint32_t>(std::max(0, parking.pool_size)));
+            PC_LOG_INFO("[UDP-PARK] enabled: watchdog={}ms pool={}",
+                        udp_parker_->watchdog_ms(), udp_parker_->pool_size());
+        } else {
+            PC_LOG_WARN("[UDP-PARK] disabled by config "
+                        "(udp_packet_parking.enabled=false): first datagrams may "
+                        "escape interception");
+        }
+    }
+
     // Both SOCKET layers run on the same strand as the tree manager, so the
     // fallback resolve is a plain in-line call — no marshalling needed.
     auto resolve_unknown_pid = [this](DWORD pid) { return tree_mgr_.resolve_pid_now(pid); };
@@ -112,9 +128,11 @@ app::app(const cli_options& opts, HINSTANCE hinstance)
                                                           parker_.get());
     wd_socket_udp_  = std::make_unique<windivert_socket_udp>(ioc_, strand_, tree_mgr_.tree(),
                                                               tree_mgr_.rules(), *udp_port_tracker_,
-                                                              resolve_unknown_pid);
+                                                              udp_session_table_, socks5_udp_mgr_,
+                                                              resolve_unknown_pid, udp_parker_.get());
     wd_network_udp_ = std::make_unique<windivert_network_udp>(*udp_port_tracker_, UDP_RELAY_PORT,
-                                                               udp_session_table_, policy_pub_);
+                                                               udp_session_table_, policy_pub_,
+                                                               udp_parker_.get());
 
     icons_.init();
 
@@ -166,6 +184,7 @@ void app::sync_groups() {
         tcp_groups_[g.id] = {g.host, g.port};
         udp_groups_[g.id] = {g.host, g.port};
     }
+    socks5_udp_mgr_.update_groups(udp_groups_);
     PC_LOG_INFO("Proxy groups synced: {} groups", tcp_groups_.size());
 }
 
@@ -211,6 +230,63 @@ nlohmann::json app::traffic_stats() const {
         };
     } else {
         j["parking"] = {{"enabled", false}};
+    }
+    return j;
+}
+
+nlohmann::json app::udp_traffic_stats() const {
+    nlohmann::json j;
+    if (wd_socket_udp_) {
+        const auto s = wd_socket_udp_->snapshot();
+        j["socket"] = {
+            {"events", s.events},
+            {"close_events", s.closes},
+            {"proxied_decisions", s.proxied_decisions},
+            {"direct_decisions", s.direct_decisions},
+            {"self_direct", s.self_direct},
+            {"pid4_echo_ignored", s.pid4_echo_ignored},
+            {"pid4_connect_ignored", s.pid4_connect_ignored},
+            {"late_rejected_proxied", s.late_rejected_proxied},
+            {"close_while_pending", s.close_while_pending},
+        };
+    }
+    if (!udp_parker_) {
+        j["parking"] = {{"enabled", false}};
+        return j;
+    }
+
+    const auto c = udp_parker_->snapshot();
+    j["parking"] = {
+        {"enabled", true},
+        {"watchdog_ms", c.watchdog_ms},
+        {"pool_size", c.pool_size},
+        {"max_packets_per_port", c.max_packets_per_port},
+        {"hires_timer", c.hires_timer},
+        {"parked", c.parked},
+        {"released_by_decision", c.released_by_decision},
+        {"released_by_decision_direct", c.released_by_decision_direct},
+        {"released_by_decision_proxied", c.released_by_decision_proxied},
+        {"released_by_watchdog", c.released_by_watchdog},
+        {"dropped_on_close", c.dropped_on_close},
+        {"dropped_on_drain", c.dropped_on_drain},
+        {"cas_lost_to_decision", c.cas_lost_to_decision},
+        {"pool_exhausted", c.pool_exhausted},
+        {"oversize_abandoned", c.oversize_abandoned},
+        {"pending_oversize_drops", c.pending_oversize_drops},
+        {"pending_overflow_drops", c.pending_overflow_drops},
+        {"pending_pool_exhausted", c.pending_pool_exhausted},
+        {"stale_drops", c.stale_drops},
+        {"gen_mismatch", c.gen_mismatch},
+        {"send_failures", c.send_failures},
+        {"pool_in_use", c.pool_in_use},
+        {"pool_peak", c.pool_peak},
+        {"park_us_max", c.park_us_max},
+        {"park_us_mean", c.released_by_decision ? c.park_us_sum / c.released_by_decision : 0},
+    };
+    if (wd_network_udp_) {
+        j["stale_forward_drops"] = wd_network_udp_->stale_drop_count();
+        j["pass_direct"] = wd_network_udp_->direct_pass_count();
+        j["pass_abandoned"] = wd_network_udp_->abandoned_pass_count();
     }
     return j;
 }
@@ -312,6 +388,7 @@ void app::start_servers_and_workers() {
     for (int i = 0; i < num_workers_; ++i) {
         workers_.emplace_back([this]() { ioc_.run(); });
     }
+    dns_mgr_.set_io_running(true);
 }
 
 void app::wait_for_tree_init() {
@@ -364,11 +441,12 @@ void app::start_traffic_layers() {
     }
 
     if (wd_network_udp_->open()) {
+        wd_network_udp_->start_parker();
         wd_network_udp_->start(2);
         PC_LOG_INFO("WinDivert UDP NETWORK layer started");
 
         udp_relay_ = std::make_unique<UdpRelay>(
-            ioc_, udp_session_table_, socks5_udp_mgr_,
+            ioc_, *udp_port_tracker_, udp_session_table_, socks5_udp_mgr_,
             wd_network_udp_->handle(), UDP_RELAY_PORT);
         if (udp_relay_->start()) {
             PC_LOG_INFO("UDP Relay started on port {}", UDP_RELAY_PORT);
@@ -393,11 +471,11 @@ void app::shutdown() noexcept {
     // DNS first — touches system-wide state visible to the user.
     dns_mgr_.stop();
 
+    if (wd_socket_udp_)  wd_socket_udp_->close();
+    if (wd_network_udp_) wd_network_udp_->stop_recv();
     socks5_udp_mgr_.stop();
     if (udp_relay_)      udp_relay_->stop();
-    if (wd_network_udp_) wd_network_udp_->close();
-    if (wd_socket_udp_)  wd_socket_udp_->close();
-    PC_LOG_INFO("UDP layers closed");
+    PC_LOG_INFO("UDP receive paths closed");
 
     if (wd_socket_)  wd_socket_->close();
     // Drain parked SYNs (sent through the NETWORK handle) before that
@@ -411,8 +489,10 @@ void app::shutdown() noexcept {
 
     ioc_.stop();
     for (auto& w : workers_) w.join();
+    dns_mgr_.set_io_running(false);
     PC_LOG_INFO("io_context stopped, {} workers joined", num_workers_);
 
+    if (wd_network_udp_) wd_network_udp_->close();
     tree_mgr_.stop();
 
     icons_.shutdown();

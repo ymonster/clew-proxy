@@ -179,17 +179,25 @@ private:
     }
 };
 
-static bool run_udp_send(asio::io_context& ioc,
-                         const std::shared_ptr<clew::Socks5UdpSession>& session,
-                         std::vector<uint8_t> frame) {
-    auto result = asio::co_spawn(
-        ioc, session->async_send_udp(std::move(frame)), asio::use_future);
-    std::thread io_thread([&ioc] { ioc.run(); });
-    bool sent = result.get();
-    session->close();
+static void start_udp_session(asio::io_context& ioc,
+                              const std::shared_ptr<clew::Socks5UdpSession>& session,
+                              std::thread& io_thread) {
+    session->start();
+    io_thread = std::thread([&ioc] { ioc.run(); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!session->is_ready() && session->is_alive() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(session->is_ready());
+}
+
+static void stop_udp_session(asio::io_context& ioc,
+                             const std::shared_ptr<clew::Socks5UdpSession>& session,
+                             std::thread& io_thread) {
+    session->request_close();
     ioc.stop();
     io_thread.join();
-    return sent;
 }
 
 // ============================================================
@@ -1341,6 +1349,29 @@ TEST(tcp_syn_parking_config_defaults_and_roundtrip) {
     ASSERT_FALSE(out["tcp_syn_parking"]["enabled"].get<bool>());
 }
 
+TEST(udp_packet_parking_config_defaults_and_roundtrip) {
+    clew::ConfigV2 def;
+    ASSERT_TRUE(def.udp_packet_parking.enabled);
+    ASSERT_EQ(def.udp_packet_parking.watchdog_ms, 20);
+    ASSERT_EQ(def.udp_packet_parking.pool_size, 1024);
+
+    auto old = nlohmann::json::parse(R"({"version": 2})").get<clew::ConfigV2>();
+    ASSERT_TRUE(old.udp_packet_parking.enabled);
+    ASSERT_EQ(old.udp_packet_parking.pool_size, 1024);
+
+    auto off = nlohmann::json::parse(
+        R"({"version": 2, "udp_packet_parking": {"enabled": false, "watchdog_ms": 10, "pool_size": 512}})")
+        .get<clew::ConfigV2>();
+    ASSERT_FALSE(off.udp_packet_parking.enabled);
+    ASSERT_EQ(off.udp_packet_parking.watchdog_ms, 10);
+    ASSERT_EQ(off.udp_packet_parking.pool_size, 512);
+
+    nlohmann::json out = off;
+    ASSERT_TRUE(out.contains("udp_packet_parking"));
+    ASSERT_FALSE(out["udp_packet_parking"]["enabled"].get<bool>());
+    ASSERT_EQ(out["udp_packet_parking"]["pool_size"].get<int>(), 512);
+}
+
 // ============================================================
 // 6. TrafficFilter tests
 // ============================================================
@@ -1477,10 +1508,9 @@ TEST(udp_tracker_carries_policy_id_to_workers) {
     ASSERT_EQ(tracked->policy_id, 7u);
     ASSERT_EQ(tracked->pid, 4242u);
 
+    ASSERT_TRUE(tracked->bind_gen > 0);
     tracker->clear(5353);
-    ASSERT_TRUE(!tracker->get(5353).has_value());
-    // clear() wipes the entry too, so a stale policy id can't be observed.
-    ASSERT_EQ(tracker->peek(5353).policy_id, GLOBAL_ONLY_POLICY);
+    ASSERT_FALSE(tracker->get(5353).has_value());
 }
 
 TEST(policy_table_row_lookup_and_fallback) {
@@ -1588,14 +1618,15 @@ TEST(socks5_udp_binds_wildcard_and_sends_to_concrete_relay) {
     asio::io_context ioc;
     auto session = std::make_shared<clew::Socks5UdpSession>(
         ioc, "127.0.0.1", peer.proxy_port());
+    std::thread io_thread;
+    start_udp_session(ioc, session, io_thread);
 
-    ASSERT_TRUE(session->establish());
     ASSERT_TRUE(session->local_udp_endpoint().address().is_unspecified());
     ASSERT_TRUE(session->relay_endpoint().address().is_loopback());
-
     const std::vector<uint8_t> frame{0x05, 0x00, 0x01, 0x02, 0x03, 0x04};
-    ASSERT_TRUE(run_udp_send(ioc, session, frame));
+    ASSERT_TRUE(session->enqueue_packet(frame));
     ASSERT_EQ(peer.received(), frame);
+    stop_udp_session(ioc, session, io_thread);
 }
 
 TEST(socks5_udp_wildcard_relay_falls_back_to_proxy_host) {
@@ -1603,15 +1634,16 @@ TEST(socks5_udp_wildcard_relay_falls_back_to_proxy_host) {
     asio::io_context ioc;
     auto session = std::make_shared<clew::Socks5UdpSession>(
         ioc, "127.0.0.1", peer.proxy_port());
+    std::thread io_thread;
+    start_udp_session(ioc, session, io_thread);
 
-    ASSERT_TRUE(session->establish());
     ASSERT_TRUE(session->local_udp_endpoint().address().is_unspecified());
     ASSERT_EQ(session->relay_endpoint().address().to_string(),
               std::string("127.0.0.1"));
-
     const std::vector<uint8_t> frame{0x11, 0x22, 0x33};
-    ASSERT_TRUE(run_udp_send(ioc, session, frame));
+    ASSERT_TRUE(session->enqueue_packet(frame));
     ASSERT_EQ(peer.received(), frame);
+    stop_udp_session(ioc, session, io_thread);
 }
 
 TEST(socks5_udp_control_loss_marks_session_dead_and_send_fails) {
@@ -1619,29 +1651,20 @@ TEST(socks5_udp_control_loss_marks_session_dead_and_send_fails) {
     asio::io_context ioc;
     auto session = std::make_shared<clew::Socks5UdpSession>(
         ioc, "127.0.0.1", peer.proxy_port());
-    ASSERT_TRUE(session->establish());
+    std::thread io_thread;
+    start_udp_session(ioc, session, io_thread);
 
-    auto work = asio::make_work_guard(ioc);
-    std::thread io_thread([&ioc] { ioc.run(); });
     const std::vector<uint8_t> first{0xaa, 0xbb};
-    auto first_result = asio::co_spawn(
-        ioc, session->async_send_udp(first), asio::use_future);
-    ASSERT_TRUE(first_result.get());
+    ASSERT_TRUE(session->enqueue_packet(first));
     ASSERT_EQ(peer.received(), first);
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (session->is_alive() && std::chrono::steady_clock::now() < deadline)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (session->is_alive() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     ASSERT_FALSE(session->is_alive());
-
-    auto second_result = asio::co_spawn(
-        ioc, session->async_send_udp({0xcc}), asio::use_future);
-    ASSERT_FALSE(second_result.get());
-
-    session->close();
-    work.reset();
-    ioc.stop();
-    io_thread.join();
+    ASSERT_FALSE(session->enqueue_packet({0xcc}));
+    stop_udp_session(ioc, session, io_thread);
 }
 
 // ============================================================

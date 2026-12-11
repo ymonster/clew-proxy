@@ -95,7 +95,7 @@ src/
 
   udp/                           - UDP relay (mirrors TCP, per-app-port sessions)
     windivert_socket_udp.hpp / windivert_network_udp.hpp
-    udp_port_tracker.hpp / udp_session_table.hpp / udp_relay.hpp
+    udp_port_tracker.hpp / udp_packet_parker.hpp / udp_session_table.hpp / udp_relay.hpp
     socks5_udp_manager.hpp / socks5_udp_session.hpp / socks5_udp_codec.hpp
 
   api/
@@ -304,7 +304,7 @@ Rules that keep it correct (numbers are the design-record item ids):
 - **Pool full → pass + pin** (8), never evict; a duplicate SYN while `pending` is dropped without allocating (19). The leak signal is `pool_in_use` not returning to 0 between bursts (12).
 - **Kill switch** `tcp_syn_parking.enabled = false` (14): no pool, no injector thread, no synchronous PID resolve, SOCKET publishes only `proxied`, NETWORK passes every undecided SYN — the pre-v0.10 code paths, for when the new code itself is what broke. Resolve and parking are a pair: resolve without parking publishes the decision ~100 µs after the SYN left, mid-flow, and the NETWORK layer then reflects an established direct connection (measured: 20/20 TLS timeouts). Startup-only; logged as `[SYN-PARK] enabled/disabled`.
 - **PID recycling at connect time**: ETW STOP is delivered as late as START, so a spawn loop hands a new process a PID whose dead predecessor is still in the tree (seen 1 in 30). `resolve_pid_now` therefore verifies every known PID against the live PSN (one `OpenProcess` + `NtQueryInformationProcess`, ~10–30 µs) and re-resolves on mismatch; the insert tombstones the stale entry and the late STOP becomes a no-op.
-- **UDP is unchanged** (11): per-packet policy table since v0.9.5; the BIND/CONNECT → first datagram lead is 5–10× TCP's and a miss costs one datagram.
+- **UDP uses a separate first-datagram parker** (see "UDP interception"): UDP has no SYN retransmission identity and supports multiple datagrams per Pending generation, so it does not reuse the TCP SYN pool or its 10 ms TTL.
 - Build: `CLEW_PROJECTION_COALESCE` is now ON (option default + `CMakePresets.json`). `resolve_pid_now` triggers a tree change on the strand; without coalescing that is an immediate full refresh + ~35 KB serialize, which would hold the next CONNECT decisions past the watchdog. If you reuse an old `build/` cache, reconfigure via the preset.
 
 Counters (`GET /api/stats` → `tcp_syn_parking`, and a `[SYN-PARK]` INFO line every 60 s when they change): `parking.released_by_watchdog` and `socket.late_rejected_proxied` are the two that mean "proxy missed a flow"; `parking.pool_in_use` must drop back to 0; `gen_mismatch`, `oversize`, `send_failures` must stay 0.
@@ -361,13 +361,17 @@ The HTTP handler `process_handlers.cpp::handle_hijack` / `handle_unhijack` no lo
 
 ### UDP interception (mirrors TCP, per-port sessions)
 
-- Same dual-layer architecture as TCP: `windivert_socket_udp` + `windivert_network_udp`
-- Each app-level UDP port gets its own SOCKS5 UDP ASSOCIATE session (RFC 1928)
-- Response routing via per-port session table — no cross-process bleed
-- `UdpTrackerEntry` is `{group_id, pid, policy_id}` — trivially copyable, `policy_id` indexes the published `PolicyTable`
-- Dst excludes: a `connect()`ed socket has one fixed destination, so the exclude is decided once on the strand at CONNECT (excluded → no tracker entry, direct). A bind-then-`sendto` socket (e.g. a DNS client) hits many destinations, so its packets are evaluated per-packet in the NETWORK worker via a `PolicyReader` (one generation compare per packet).
-- The SOCKS5 UDP data socket binds the wildcard address (to reach a remote relay), so downstream drops any datagram whose sender is not the relay endpoint.
-- See `src/udp/` for all UDP-specific files
+- Same dual-layer architecture as TCP: `windivert_socket_udp` + `windivert_network_udp`.
+- Each app-level UDP port gets its own SOCKS5 UDP ASSOCIATE session (RFC 1928). Response routing uses the per-port session table and `(pid, endpoint_id, bind_gen)` identity.
+- `UdpPortTracker` has five states: `Empty / Pending / Proxied / Direct / Abandoned`. Decided-state reads use atomic words; state transitions use per-slot-striped short locks. Decisions have no TCP-style TTL and remain valid until the same-generation CLOSE.
+- **First-datagram parking**: an `Empty` outbound datagram is copied into `UdpPacketParker` before the SOCKET BIND decision arrives. Up to 8 datagrams per port form a FIFO; a dedicated injector releases them after Proxied/Direct publication. The watchdog releases an undecided FIFO unchanged after 20 ms and pins the generation `Abandoned`, so a late Proxied decision cannot hijack it.
+- **Ordered release**: with parking enabled, 256 per-port mutex stripes order each port's decision, forwarding and injector release (different ports remain parallel). A release barrier keeps later decided packets queued until earlier parked packets drain. Generation changes and CLOSE remove old queued packets immediately; an already-popped request is checked against its release epoch and discarded if stale. Pool generations wrap within the tracker's 24-bit field.
+- The parked Proxied path is the same forwarding function as the live path: per-packet `PolicyReader` exclusion, `UdpSessionTable::upsert` (destination, interface indices and generation), address reflection and checksum recalculation. A stale-generation upsert failure drops the packet; it never falls back to direct.
+- Bounded degradation: pool entries hold at most 2048 bytes. An oversized or pool-full `Empty` first packet passes unchanged and becomes `Abandoned`. The same failures on later `Pending` packets are tail-drops, preventing proxy bypass and FIFO reordering. `pool_in_use` must return to 0; pool, watchdog, late-decision and drop counters are under `GET /api/stats` → `udp_packet_parking`. For leak diagnosis, `pass_direct` / `pass_abandoned` count live NETWORK hits on decided slots, while `parking.released_by_decision_direct` / `released_by_decision_proxied` count only parked releases.
+- Direct is explicit while parking is enabled: unproxied processes, unknown PIDs, excluded CONNECT destinations and Clew's own UDP sockets publish `Direct` on the application strand. PID=4 traffic publishes Direct only on BIND. Every PID=4 CONNECT is ignored (`socket.pid4_connect_ignored`), including Empty, Pending and Abandoned slots; `socket.pid4_echo_ignored` additionally counts echoes on already-decided non-PID=4 slots. This prevents a late CONNECT echo from leaving a Direct slot after CLOSE or releasing a new flow's parked first datagram direct. With parking disabled, Direct entries are not stored and the old no-parking path is restored.
+- Pending CLOSE uses the first packet's kernel timestamp to reject an old socket's CLOSE. Abandoned CLOSE uses `pinned_ts` and clears both identified and ownerless entries. Empty packets older than `closed_ts` are dropped instead of being parked into a reused generation. Shutdown stops the injector before closing the NETWORK handle; any still-undecided FIFOs are dropped rather than leaked direct.
+- Dst excludes for bind-then-`sendto` sockets remain per-packet because one socket can target many destinations. The SOCKS5 UDP data socket binds the wildcard address, so downstream drops any datagram whose sender is not the relay endpoint.
+- `udp_packet_parking` is startup-only. `enabled: false` is the kill switch; `watchdog_ms` is clamped to 5–50 and `pool_size` to 32–4096. The initial configuration is `{ "enabled": true, "watchdog_ms": 20, "pool_size": 1024 }`.
 
 ### DNS proxy (optional, off by default)
 
@@ -462,11 +466,12 @@ Push events (delivered via `WM_PUSH_TO_FRONTEND` → `PostWebMessageAsJson`,
     "listen_host": "127.0.0.2",
     "listen_port": 53
   },
-  "tcp_syn_parking": { "enabled": true, "watchdog_ms": 20, "pool_size": 256 }
+  "tcp_syn_parking": { "enabled": true, "watchdog_ms": 20, "pool_size": 256 },
+  "udp_packet_parking": { "enabled": true, "watchdog_ms": 20, "pool_size": 1024 }
 }
 ```
 
-`tcp_syn_parking` is read at startup only. `enabled: false` is the kill switch (see "TCP SYN parking"); `watchdog_ms` is clamped to 5–50 and `pool_size` to 32–4096.
+Both parking configurations are read at startup only. Each `enabled: false` is an independent kill switch (see "TCP SYN parking" and "UDP interception"); `watchdog_ms` is clamped to 5–50 and `pool_size` to 32–4096.
 
 ## Build
 

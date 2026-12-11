@@ -14,11 +14,11 @@ namespace clew {
 
 class stats_service {
 public:
-    // traffic: optional provider of the WinDivert-layer counters (SOCKET
-    // decisions, SYN parking). Supplied by app so this layer stays free of
-    // the WinDivert headers; its result lands under "tcp_syn_parking".
+    // Optional WinDivert counter providers keep this layer free of WinDivert
+    // headers. Their results land under tcp_syn_parking / udp_packet_parking.
     explicit stats_service(strand_bound_manager& exec,
-                           std::function<nlohmann::json()> traffic = {});
+                           std::function<nlohmann::json()> traffic = {},
+                           std::function<nlohmann::json()> udp_traffic = {});
 
     stats_service(const stats_service&)            = delete;
     stats_service& operator=(const stats_service&) = delete;
@@ -32,6 +32,7 @@ public:
 private:
     strand_bound_manager&           exec_;
     std::function<nlohmann::json()> traffic_;
+    std::function<nlohmann::json()> udp_traffic_;
 };
 
 } // namespace clew

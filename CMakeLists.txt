@@ -50,7 +50,7 @@ endif()
 
 # MSVC-specific settings
 if(MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options(/utf-8 /bigobj)
 endif()
 
 # Option to enable WebView2 GUI support

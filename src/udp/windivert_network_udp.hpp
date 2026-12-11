@@ -1,15 +1,5 @@
 #pragma once
 
-// WinDivert NETWORK layer for UDP: intercept + reflect + inject.
-// Independent from TCP NETWORK layer — separate handle, filter, workers.
-//
-// Forward path (app -> relay):
-//   Outbound UDP from tracked port → swap addrs, DstPort=relay_port, Outbound=0
-//   Session info saved to UdpSessionTable for relay to restore original dst.
-//
-// Reply injection is done by the relay via the shared handle (WinDivertSend).
-// This class exposes handle() for that purpose.
-
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -18,13 +8,15 @@
 #include <windows.h>
 #include <windivert.h>
 
-#include <vector>
-#include <thread>
 #include <atomic>
 #include <cstring>
-#include "core/log.hpp"
+#include <functional>
+#include <thread>
+#include <vector>
 
+#include "core/log.hpp"
 #include "rules/policy_table.hpp"
+#include "udp/udp_packet_parker.hpp"
 #include "udp/udp_port_tracker.hpp"
 #include "udp/udp_session_table.hpp"
 
@@ -32,20 +24,25 @@ namespace clew {
 
 class windivert_network_udp {
 public:
+    using raw_sender = std::function<bool(uint8_t*, UINT, WINDIVERT_ADDRESS*)>;
+
     windivert_network_udp(UdpPortTracker& tracker, uint16_t relay_port,
                           UdpSessionTable& session_table,
-                          const PolicyPublisher& policies)
+                          const PolicyPublisher& policies,
+                          UdpPacketParker* parker = nullptr,
+                          raw_sender send = {})
         : tracker_(tracker)
         , relay_port_(relay_port)
         , session_table_(session_table)
         , policies_(policies)
-    {}
+        , parker_(parker)
+        , raw_sender_(std::move(send))
+        , parked_policies_(policies_) {}
 
     ~windivert_network_udp() { close(); }
 
     bool open() {
-        const char* filter = "udp and outbound and !loopback";
-
+        const char* filter = "ip and udp and outbound and !loopback";
         handle_ = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 0, 0);
         if (handle_ == INVALID_HANDLE_VALUE) {
             PC_LOG_ERROR("[WD-NET-UDP] Open failed: {}", GetLastError());
@@ -55,140 +52,270 @@ public:
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_TIME, 2000);
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
-
         PC_LOG_INFO("[WD-NET-UDP] Opened (filter: {})", filter);
         return true;
     }
 
+    void start_parker() {
+        if (!parker_) return;
+        parker_->start([this](uint8_t* packet, UINT length,
+                              WINDIVERT_ADDRESS* address, udp_slot_state decision,
+                              const UdpTrackerEntry& tracked) {
+            return forward_decided(packet, length, address, decision, tracked,
+                                   parked_policies_);
+        });
+    }
+
     void start(int num_workers = 2) {
-        running_ = true;
-        for (int i = 0; i < num_workers; i++) {
-            workers_.emplace_back([this](std::stop_token st) {
-                worker_loop(st);
-            });
+        running_.store(true, std::memory_order_release);
+        recv_stopped_ = false;
+        for (int i = 0; i < num_workers; ++i) {
+            workers_.emplace_back([this](std::stop_token token) { worker_loop(token); });
         }
         PC_LOG_INFO("[WD-NET-UDP] {} workers started", num_workers);
     }
 
+    void stop_recv() {
+        if (recv_stopped_.exchange(true)) return;
+        running_.store(false, std::memory_order_release);
+        for (auto& worker : workers_) worker.request_stop();
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            if (!WinDivertShutdown(handle_, WINDIVERT_SHUTDOWN_RECV)) {
+                const auto error = GetLastError();
+                if (error != ERROR_INVALID_HANDLE && error != ERROR_NO_DATA) {
+                    PC_LOG_DEBUG("[WD-NET-UDP] Shutdown recv failed: {}", error);
+                }
+            }
+        }
+        workers_.clear();
+        PC_LOG_DEBUG("[WD-NET-UDP] Receive workers stopped");
+    }
+
     void close() {
-        if (closed_) return;
-        closed_ = true;
-        running_ = false;
-        for (auto& w : workers_) w.request_stop();
+        stop_recv();
+        if (parker_) parker_->stop();
+        if (closed_.exchange(true)) return;
         if (handle_ != INVALID_HANDLE_VALUE) {
             WinDivertClose(handle_);
             handle_ = INVALID_HANDLE_VALUE;
         }
-        workers_.clear();
-        PC_LOG_INFO("[WD-NET-UDP] Closed (reflected={}, passed={})",
-                     reflect_count_.load(), pass_count_.load());
+        PC_LOG_INFO("[WD-NET-UDP] Closed (reflected={}, passed={}, stale_drops={})",
+                    reflect_count_.load(), pass_count_.load(), stale_drop_count_.load());
     }
 
-    // Expose handle for reply injection from relay
     HANDLE handle() const { return handle_; }
-
     uint64_t reflect_count() const { return reflect_count_; }
     uint64_t pass_count() const { return pass_count_; }
+    uint64_t direct_pass_count() const { return direct_pass_count_; }
+    uint64_t abandoned_pass_count() const { return abandoned_pass_count_; }
+    uint64_t stale_drop_count() const { return stale_drop_count_; }
+
+    bool forward_decided(uint8_t* packet, UINT length,
+                         WINDIVERT_ADDRESS* address, udp_slot_state decision,
+                         const UdpTrackerEntry& tracked, PolicyReader& policies) {
+        if (decision != udp_slot_state::proxied) return passthrough(packet, length, address);
+
+        PWINDIVERT_IPHDR ip = nullptr;
+        PWINDIVERT_UDPHDR udp = nullptr;
+        WinDivertHelperParsePacket(
+            packet, length, &ip, nullptr, nullptr, nullptr, nullptr,
+            nullptr, &udp, nullptr, nullptr, nullptr, nullptr);
+        if (!ip || !udp) return passthrough(packet, length, address);
+        return forward_parsed(packet, length, address, ip, udp, tracked, policies);
+    }
+
+    void handle_datagram(uint8_t* packet, UINT length,
+                         WINDIVERT_ADDRESS* address, PolicyReader& policies) {
+        PWINDIVERT_IPHDR ip = nullptr;
+        PWINDIVERT_UDPHDR udp = nullptr;
+        WinDivertHelperParsePacket(
+            packet, length, &ip, nullptr, nullptr, nullptr, nullptr,
+            nullptr, &udp, nullptr, nullptr, nullptr, nullptr);
+        if (!ip || !udp) {
+            passthrough(packet, length, address);
+            return;
+        }
+
+        const auto source_port = ntohs(udp->SrcPort);
+        std::unique_lock<std::mutex> ordered;
+        if (parker_) ordered = parker_->lock_port(source_port);
+        for (;;) {
+            const auto view = tracker_.load(source_port);
+            switch (view.state()) {
+            case udp_slot_state::proxied: {
+                auto tracked = tracker_.get(source_port);
+                if (!tracked) continue;
+                if (parker_ && parker_->append_decided(source_port, udp_slot_state::proxied,
+                                            *tracked, packet, length, *address)) {
+                    return;
+                }
+                forward_parsed(packet, length, address, ip, udp, *tracked, policies);
+                return;
+            }
+            case udp_slot_state::direct:
+            case udp_slot_state::abandoned: {
+                UdpTrackerEntry tracked{};
+                if (view.state() == udp_slot_state::direct) {
+                    auto current = tracker_.get(source_port);
+                    if (!current) continue;
+                    tracked = *current;
+                }
+                if (parker_ && parker_->append_decided(source_port, view.state(), tracked,
+                                            packet, length, *address)) {
+                    return;
+                }
+                if (view.state() == udp_slot_state::direct) {
+                    direct_pass_count_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    abandoned_pass_count_.fetch_add(1, std::memory_order_relaxed);
+                }
+                passthrough(packet, length, address);
+                return;
+            }
+            case udp_slot_state::pending: {
+                if (!parker_) {
+                    passthrough(packet, length, address);
+                    return;
+                }
+                if (length > UdpPacketParker::MAX_PACKET) {
+                    parker_->note_pending_oversize();
+                    return;
+                }
+                const udp_parked_ref head{udp_word_idx(view.word), udp_word_gen(view.word)};
+                parker_->append(head, packet, length, *address, source_port);
+                return;
+            }
+            case udp_slot_state::empty:
+                break;
+            }
+
+            if (!parker_) {
+                passthrough(packet, length, address);
+                return;
+            }
+            if (address->Timestamp < view.closed_ts) {
+                stale_drop_count_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (length > UdpPacketParker::MAX_PACKET) {
+                parker_->note_oversize_abandoned();
+                if (tracker_.pin_abandoned(source_port, view.word, address->Timestamp)) {
+                    passthrough(packet, length, address);
+                    return;
+                }
+                continue;
+            }
+
+            const auto result = parker_->park_first(
+                packet, length, *address, source_port, view.word);
+            if (result == udp_park_result::parked) return;
+            if (result == udp_park_result::cas_lost) continue;
+
+            parker_->note_pool_exhausted();
+            if (tracker_.pin_abandoned(source_port, view.word, address->Timestamp)) {
+                passthrough(packet, length, address);
+                return;
+            }
+        }
+    }
 
 private:
     UdpPortTracker& tracker_;
     uint16_t relay_port_;
     UdpSessionTable& session_table_;
     const PolicyPublisher& policies_;
+    UdpPacketParker* parker_;
+    raw_sender raw_sender_;
+    PolicyReader parked_policies_;
 
     HANDLE handle_{INVALID_HANDLE_VALUE};
-    bool closed_{false};
+    std::atomic<bool> closed_{false};
+    std::atomic<bool> recv_stopped_{false};
     std::atomic<bool> running_{false};
     std::vector<std::jthread> workers_;
-
     std::atomic<uint64_t> reflect_count_{0};
     std::atomic<uint64_t> pass_count_{0};
+    std::atomic<uint64_t> direct_pass_count_{0};
+    std::atomic<uint64_t> abandoned_pass_count_{0};
+    std::atomic<uint64_t> stale_drop_count_{0};
 
-    void worker_loop(std::stop_token st) {
-        uint8_t pkt_buf[65535];
-        WINDIVERT_ADDRESS addr;
-        // Per-worker view of the published policy table. The hot path below is
-        // one atomic generation load; the table itself is only swapped when the
-        // config actually changed.
+    bool send_raw(uint8_t* packet, UINT length, WINDIVERT_ADDRESS* address) {
+        if (raw_sender_) return raw_sender_(packet, length, address);
+        return WinDivertSend(handle_, packet, length, nullptr, address) != FALSE;
+    }
+
+    bool passthrough(uint8_t* packet, UINT length, WINDIVERT_ADDRESS* address) {
+        if (!send_raw(packet, length, address)) {
+            PC_LOG_WARN("[WD-NET-UDP] Direct send failed: {}", GetLastError());
+            return false;
+        }
+        pass_count_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool forward_parsed(uint8_t* packet, UINT length,
+                        WINDIVERT_ADDRESS* address, PWINDIVERT_IPHDR ip,
+                        PWINDIVERT_UDPHDR udp, const UdpTrackerEntry& tracked,
+                        PolicyReader& policies) {
+        const auto source_port = ntohs(udp->SrcPort);
+        const auto destination_ip = ntohl(ip->DstAddr);
+        const auto exclude_reason = policies.evaluate(tracked.policy_id, destination_ip);
+        if (exclude_reason != IpExcludeReason::none) {
+            PC_LOG_DEBUG("[WD-NET-UDP] Direct PID={} port={} -> {}:{} reason={}",
+                         tracked.pid, source_port,
+                         CidrRange::uint_to_ip(destination_ip),
+                         ntohs(udp->DstPort), ip_exclude_reason_name(exclude_reason));
+            return passthrough(packet, length, address);
+        }
+
+        UdpSession session{};
+        session.orig_dst_addr = ip->DstAddr;
+        session.orig_dst_port = udp->DstPort;
+        session.app_src_addr = ip->SrcAddr;
+        session.app_src_port = source_port;
+        session.pid = tracked.pid;
+        session.group_id = tracked.group_id;
+        session.ifidx = address->Network.IfIdx;
+        session.subifidx = address->Network.SubIfIdx;
+        session.endpoint_id = tracked.endpoint_id;
+        session.bind_gen = tracked.bind_gen;
+        if (!session_table_.upsert(source_port, session)) {
+            stale_drop_count_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+
+        const auto original_source = ip->SrcAddr;
+        ip->SrcAddr = ip->DstAddr;
+        ip->DstAddr = original_source;
+        udp->DstPort = htons(relay_port_);
+        address->Outbound = 0;
+        WinDivertHelperCalcChecksums(packet, length, address, 0);
+
+        if (!send_raw(packet, length, address)) {
+            PC_LOG_WARN("[WD-NET-UDP] Reflect send failed: {}", GetLastError());
+            return false;
+        }
+        reflect_count_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    void worker_loop(std::stop_token token) {
+        uint8_t packet_buffer[65535];
+        WINDIVERT_ADDRESS address;
         PolicyReader policies(policies_);
 
-        while (!st.stop_requested() && running_) {
-            UINT pkt_len = sizeof(pkt_buf);
-            if (!WinDivertRecv(handle_, pkt_buf, pkt_len, &pkt_len, &addr)) {
-                DWORD err = GetLastError();
-                if (err == ERROR_NO_DATA || err == ERROR_INVALID_HANDLE) break;
+        while (!token.stop_requested() && running_.load(std::memory_order_acquire)) {
+            UINT packet_length = sizeof(packet_buffer);
+            if (!WinDivertRecv(handle_, packet_buffer, packet_length,
+                               &packet_length, &address)) {
+                const auto error = GetLastError();
+                if (error == ERROR_NO_DATA || error == ERROR_INVALID_HANDLE ||
+                    error == ERROR_OPERATION_ABORTED) {
+                    break;
+                }
                 continue;
             }
-
-            PWINDIVERT_IPHDR ip = nullptr;
-            PWINDIVERT_UDPHDR udp = nullptr;
-            PVOID payload = nullptr;
-            UINT payload_len = 0;
-
-            WinDivertHelperParsePacket(
-                pkt_buf, pkt_len,
-                &ip, nullptr, nullptr, nullptr, nullptr,
-                nullptr, &udp, &payload, &payload_len, nullptr, nullptr);
-
-            if (!ip || !udp) {
-                WinDivertSend(handle_, pkt_buf, pkt_len, nullptr, &addr);
-                continue;
-            }
-
-            uint16_t src_port = ntohs(udp->SrcPort);
-
-            // Check if this port is tracked for UDP proxy
-            auto tracked = tracker_.get(src_port);
-            if (!tracked) {
-                // Not tracked — passthrough
-                WinDivertSend(handle_, pkt_buf, pkt_len, nullptr, &addr);
-                pass_count_.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-
-            const auto& te = *tracked;
-
-            const uint32_t dest_ip = ntohl(ip->DstAddr);
-            const auto exclude_reason = policies.evaluate(te.policy_id, dest_ip);
-            if (exclude_reason != IpExcludeReason::none) {
-                WinDivertSend(handle_, pkt_buf, pkt_len, nullptr, &addr);
-                pass_count_.fetch_add(1, std::memory_order_relaxed);
-                PC_LOG_DEBUG("[WD-NET-UDP] Direct PID={} port={} -> {}:{} reason={}",
-                             te.pid, src_port,
-                             CidrRange::uint_to_ip(dest_ip),
-                             ntohs(udp->DstPort),
-                             ip_exclude_reason_name(exclude_reason));
-                continue;
-            }
-
-            // Save session info BEFORE modifying packet
-            UdpSession session{};
-            session.orig_dst_addr = ip->DstAddr;
-            session.orig_dst_port = udp->DstPort;
-            session.app_src_addr  = ip->SrcAddr;
-            session.app_src_port  = src_port;
-            session.pid           = te.pid;
-            session.group_id      = te.group_id;
-            session.ifidx         = addr.Network.IfIdx;
-            session.subifidx      = addr.Network.SubIfIdx;
-            session_table_.upsert(src_port, session);
-
-            // Reflection: swap addrs, set DstPort=relay, flip to inbound
-            uint32_t tmp = ip->SrcAddr;
-            ip->SrcAddr = ip->DstAddr;
-            ip->DstAddr = tmp;
-
-            udp->DstPort = htons(relay_port_);
-            // SrcPort unchanged — relay uses it to identify the app
-
-            addr.Outbound = 0;
-            WinDivertHelperCalcChecksums(pkt_buf, pkt_len, &addr, 0);
-
-            if (!WinDivertSend(handle_, pkt_buf, pkt_len, nullptr, &addr)) {
-                PC_LOG_WARN("[WD-NET-UDP] Reflect send failed: {}", GetLastError());
-            } else {
-                reflect_count_.fetch_add(1, std::memory_order_relaxed);
-            }
+            handle_datagram(packet_buffer, packet_length, &address, policies);
         }
     }
 };

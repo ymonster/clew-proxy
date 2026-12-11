@@ -47,6 +47,7 @@
 #include "services/stats_service.hpp"
 #include "transport/http_api_server.hpp"
 #include "udp/socks5_udp_manager.hpp"
+#include "udp/udp_packet_parker.hpp"
 #include "udp/udp_port_tracker.hpp"
 #include "udp/udp_relay.hpp"
 #include "udp/udp_session_table.hpp"
@@ -96,8 +97,9 @@ private:
     void                                           sync_groups();
     [[nodiscard]] std::pair<std::string, uint16_t> pick_proxy_endpoint() const;
     [[nodiscard]] std::unique_ptr<webview_app>     create_gui();
-    // SOCKET-layer + SYN-parking counters for /api/stats (called off-strand).
+    // SOCKET-layer + parking counters for /api/stats (called off-strand).
     [[nodiscard]] nlohmann::json                   traffic_stats() const;
+    [[nodiscard]] nlohmann::json                   udp_traffic_stats() const;
 
     static constexpr int      API_PORT       = 18080;
     static constexpr uint16_t UDP_RELAY_PORT = 19999;
@@ -136,6 +138,7 @@ private:
     // rather than inside the rule engine because the workers must read it
     // without going through the strand.
     PolicyPublisher                       policy_pub_;
+    std::unique_ptr<UdpPacketParker>       udp_parker_;
     std::unique_ptr<windivert_socket_udp>  wd_socket_udp_;
     std::unique_ptr<windivert_network_udp> wd_network_udp_;
     Socks5UdpManager                       socks5_udp_mgr_;
