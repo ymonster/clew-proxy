@@ -1155,6 +1155,65 @@ TEST(parking_decided_oversize_drops_during_barrier_without_pool_overflow) {
     network.close();
 }
 
+TEST(parking_watchdog_does_not_abandon_already_decided_chain) {
+    ParkingFixture fixture(5);
+
+    // Mid-publish lock-split: tracker already transitioned to proxied while
+    // the old pending chain is still present in parker.chains_.
+    constexpr uint16_t port = 55146;
+    auto first = make_udp_datagram(
+        port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x41);
+    fixture.send(first, 100);
+    ASSERT_EQ(fixture.tracker->state(port), udp_slot_state::pending);
+
+    clew::UdpTrackerEntry entry;
+    entry.pid = 4242;
+    entry.group_id = 1;
+    entry.endpoint_id = 9;
+    const auto pub = fixture.tracker->publish(port, udp_slot_state::proxied, entry, 101);
+    ASSERT_EQ(pub.outcome, clew::udp_publish_outcome::released_parked);
+    ASSERT_TRUE(pub.parked.valid());
+    entry.bind_gen = pub.generation;
+
+    ASSERT_FALSE(fixture.parker->abandon(
+        pub.parked, port, fixture.tracker->load(port).word, 100));
+    std::this_thread::sleep_for(30ms);
+    ASSERT_EQ(fixture.tracker->state(port), udp_slot_state::proxied);
+    ASSERT_EQ(fixture.parker->snapshot().released_by_watchdog, 0u);
+    ASSERT_TRUE(fixture.sent().empty());
+
+    fixture.parker->release(pub.parked, port, udp_slot_state::proxied, entry);
+    ASSERT_TRUE(wait_for([&fixture] { return fixture.sent().size() == 1; }));
+    ASSERT_TRUE(wait_for([&fixture] { return fixture.parker->snapshot().pool_in_use == 0; }));
+    ASSERT_EQ(fixture.sent()[0].address.Outbound, 0);
+    ASSERT_EQ(fixture.sent()[0].packet[28], 0x41);
+    ASSERT_EQ(fixture.parker->snapshot().gen_mismatch, 0u);
+    ASSERT_EQ(fixture.parker->snapshot().stale_drops, 0u);
+
+    auto second = make_udp_datagram(
+        port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x42);
+    fixture.send(second, 102);
+    ASSERT_EQ(fixture.sent().size(), 2u);
+    ASSERT_EQ(fixture.sent()[1].address.Outbound, 0);
+    ASSERT_EQ(fixture.network->abandoned_pass_count(), 0u);
+
+    // Mid-close lock-split: tracker already transitioned to empty while
+    // the old pending chain is still present in parker.chains_.
+    constexpr uint16_t close_port = 55147;
+    auto close_pkt = make_udp_datagram(
+        close_port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x43);
+    fixture.send(close_pkt, 200);
+    const auto closed = fixture.tracker->on_close(close_port, 4242, 9, 201);
+    ASSERT_TRUE(closed.parked.valid());
+    std::this_thread::sleep_for(30ms);
+    ASSERT_EQ(fixture.tracker->state(close_port), udp_slot_state::empty);
+    ASSERT_EQ(fixture.parker->snapshot().released_by_watchdog, 0u);
+
+    fixture.parker->drop(closed.parked);
+    ASSERT_EQ(fixture.parker->snapshot().dropped_on_close, 1u);
+    ASSERT_EQ(fixture.parker->snapshot().pool_in_use, 0u);
+}
+
 TEST(parking_kill_switch_preserves_unparked_and_decided_paths) {
     auto tracker = std::make_unique<clew::UdpPortTracker>();
     clew::UdpSessionTable table;

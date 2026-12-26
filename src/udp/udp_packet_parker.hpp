@@ -259,11 +259,14 @@ public:
 
     bool abandon(udp_parked_ref head, uint16_t port, uint64_t expected,
                  int64_t timestamp) {
+        using enum udp_slot_state;
+        const auto pending_word = udp_pack_word(pending, head.gen, head.idx);
+        if (!head.valid() || expected != pending_word) return false;
         auto ordered = lock_port(port);
-        if (!tracker_.pin_abandoned(port, expected, timestamp)) return false;
+        if (!tracker_.pin_abandoned(port, pending_word, timestamp)) return false;
         std::lock_guard lock(mu_);
-        update_decision_locked(port, udp_slot_state::abandoned, 0, {});
-        release_locked(head, port, udp_slot_state::abandoned, 0, {}, true);
+        update_decision_locked(port, abandoned, 0, {});
+        release_locked(head, port, abandoned, 0, {}, true);
         signal_queue();
         return true;
     }
@@ -578,9 +581,12 @@ private:
             std::lock_guard lock(mu_);
             for (const auto& [idx, parked] : chains_) {
                 if (now - parked.first_park_qpc < watchdog_ticks_) continue;
+                const auto expected_word = udp_pack_word(
+                    udp_slot_state::pending, parked.head.gen, parked.head.idx);
                 const auto view = tracker_.load(parked.port);
+                if (view.word != expected_word) continue;
                 expired.push_back({parked.port, parked.head,
-                                   pool_[parked.head.idx].kernel_ts, view.word});
+                                   pool_[parked.head.idx].kernel_ts, expected_word});
             }
         }
         for (const auto& head : expired) {
