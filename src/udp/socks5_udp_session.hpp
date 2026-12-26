@@ -262,7 +262,7 @@ public:
                      Callbacks callbacks = {})
         : manager_state_(std::make_shared<ManagerSharedState>())
         , budget_(std::make_shared<UdpSessionBudget>(manager_state_))
-        , identity_{.session_id = manager_state_->next_session_id.fetch_add(1) + 1}
+        , identity_{.session_id = next_standalone_session_id()}
         , proxy_config_{proxy_host, proxy_port}
         , callbacks_(std::move(callbacks))
         , strand_(asio::make_strand(ioc))
@@ -361,6 +361,16 @@ public:
 
     const udp::endpoint& relay_endpoint() const { return relay_endpoint_; }
 
+#ifdef CLEW_TEST_HOOKS
+    using test_on_closed_wrapper =
+        std::function<void(uint64_t, const std::function<void()>&)>;
+
+    static void set_test_standalone_on_closed_wrapper(test_on_closed_wrapper wrapper) {
+        std::lock_guard lock(test_close_hook_mutex());
+        test_standalone_on_closed_wrapper() = std::move(wrapper);
+    }
+#endif
+
 private:
     struct QueuedPacket {
         std::vector<uint8_t> frame;
@@ -399,6 +409,23 @@ private:
             reserved = 0;
         }
     };
+
+    static uint64_t next_standalone_session_id() noexcept {
+        static std::atomic<uint64_t> next_id{0};
+        return next_id.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+#ifdef CLEW_TEST_HOOKS
+    static std::mutex& test_close_hook_mutex() {
+        static std::mutex mu;
+        return mu;
+    }
+
+    static test_on_closed_wrapper& test_standalone_on_closed_wrapper() {
+        static test_on_closed_wrapper wrapper;
+        return wrapper;
+    }
+#endif
 
     void drop_queue_full() {
         dropped_queue_full_.fetch_add(1, std::memory_order_relaxed);
@@ -470,7 +497,22 @@ private:
         if (managed_) {
             manager_state_->remove_if_id(identity_);
         } else if (callbacks_.on_closed) {
+#ifdef CLEW_TEST_HOOKS
+            test_on_closed_wrapper wrapper;
+            {
+                std::lock_guard lock(test_close_hook_mutex());
+                wrapper = test_standalone_on_closed_wrapper();
+            }
+            if (wrapper) {
+                wrapper(identity_.session_id,
+                        [callback = callbacks_.on_closed,
+                         session_id = identity_.session_id] { callback(session_id); });
+            } else {
+                callbacks_.on_closed(identity_.session_id);
+            }
+#else
             callbacks_.on_closed(identity_.session_id);
+#endif
         }
     }
 

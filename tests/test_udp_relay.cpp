@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <vector>
 
+#define CLEW_TEST_HOOKS
 #include "core/dns_forwarder.hpp"
 #include "core/dns_manager.hpp"
 #include "core/log.hpp"
@@ -1902,6 +1903,140 @@ TEST(dns_forwarder_repeated_start_stop_and_bind_failure) {
         ASSERT_FALSE(std::filesystem::exists(state_file));
     }
     std::filesystem::remove(state_file);
+}
+
+TEST(dns_forwarder_ignores_stale_callbacks_from_replaced_standalone_session) {
+    uint64_t baseline_id = 0;
+    {
+        asio::io_context standalone_ioc;
+        auto first_session = std::make_shared<clew::Socks5UdpSession>(
+            standalone_ioc, "127.0.0.1", uint16_t{1080});
+        auto second_session = std::make_shared<clew::Socks5UdpSession>(
+            standalone_ioc, "127.0.0.1", uint16_t{1080});
+        ASSERT_TRUE(first_session->id() != 0);
+        ASSERT_TRUE(second_session->id() > first_session->id());
+        baseline_id = second_session->id();
+    }
+
+    MockSocks5Server server1;
+    MockSocks5Server server2;
+    server2.set_behavior(MockSocks5Server::Behavior::StallGreeting);
+    IoRunner runner;
+    auto forwarder = std::make_shared<clew::dns_forwarder>(
+        runner.ioc, "127.0.0.2", uint16_t{0},
+        "127.0.0.1", server1.tcp_port(), "203.0.113.53", uint16_t{53});
+    forwarder->set_io_running(true);
+    ASSERT_TRUE(forwarder->start());
+    const auto listen = forwarder->local_endpoint();
+    runner.start();
+
+    std::mutex hook_mutex;
+    std::condition_variable hook_cv;
+    uint64_t paused_session_id = 0;
+    bool s1_close_captured = false;
+    std::function<void()> deferred_on_closed;
+
+    struct ScopedCleanup {
+        MockSocks5Server& server2;
+        std::shared_ptr<clew::dns_forwarder>& forwarder;
+        IoRunner& runner;
+
+        ScopedCleanup(MockSocks5Server& srv,
+                      std::shared_ptr<clew::dns_forwarder>& fwd,
+                      IoRunner& io) noexcept
+            : server2(srv), forwarder(fwd), runner(io) {}
+        ScopedCleanup(const ScopedCleanup&) = delete;
+        ScopedCleanup& operator=(const ScopedCleanup&) = delete;
+        ScopedCleanup(ScopedCleanup&&) = delete;
+        ScopedCleanup& operator=(ScopedCleanup&&) = delete;
+
+        ~ScopedCleanup() noexcept {
+            try {
+                clew::Socks5UdpSession::set_test_standalone_on_closed_wrapper({});
+                server2.release_stalled();
+                if (forwarder) forwarder->stop();
+                runner.stop();
+            } catch (...) {
+                // Best-effort test teardown; destructors must not throw.
+            }
+        }
+    };
+    ScopedCleanup cleanup{server2, forwarder, runner};
+
+    asio::io_context client_ioc;
+    udp::socket client(client_ioc, {asio::ip::address_v4::loopback(), 0});
+    asio::error_code ec;
+    std::vector<uint8_t> response;
+
+    // Establish initial session S1 on server1.
+    client.send_to(asio::buffer(dns_query(0x7100)), listen, 0, ec);
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(receive_udp(client, response, 2s));
+    ASSERT_TRUE(response.size() >= 2);
+    ASSERT_EQ(response[0], 0x71);
+    ASSERT_EQ(response[1], 0x00);
+    ASSERT_EQ(server1.tcp_accept_count(), 1u);
+
+    // Defer S1's on_closed without blocking either S1's or forwarder's strand
+    // (request_close() uses asio::dispatch and may run close_in_strand inline).
+    clew::Socks5UdpSession::set_test_standalone_on_closed_wrapper(
+        [&hook_mutex, &hook_cv, &s1_close_captured, &paused_session_id, &deferred_on_closed](
+            uint64_t session_id, const std::function<void()>& emit_on_closed) {
+            bool captured = false;
+            {
+                std::lock_guard lock(hook_mutex);
+                if (!s1_close_captured) {
+                    captured = true;
+                    paused_session_id = session_id;
+                    deferred_on_closed = emit_on_closed;
+                    s1_close_captured = true;
+                    hook_cv.notify_all();
+                }
+            }
+            if (!captured) emit_on_closed();
+        });
+
+    ASSERT_TRUE(forwarder->reconfigure(
+        "127.0.0.1", server2.tcp_port(), "203.0.113.53", 53));
+    {
+        std::unique_lock lock(hook_mutex);
+        ASSERT_TRUE(hook_cv.wait_for(lock, 5s, [&s1_close_captured] { return s1_close_captured; }));
+        ASSERT_TRUE(paused_session_id > baseline_id);
+    }
+    clew::Socks5UdpSession::set_test_standalone_on_closed_wrapper({});
+
+    // Send 0x7101 and wait until replacement session S2 connects to stalled server2.
+    client.send_to(asio::buffer(dns_query(0x7101)), listen, 0, ec);
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(wait_for([&server2] { return server2.tcp_accept_count() == 1u; }, 2s));
+
+    // Now post S1's stale on_closed onto forwarder's strand BEFORE S2 can finish handshake.
+    std::function<void()> emit_stale_close;
+    {
+        std::lock_guard lock(hook_mutex);
+        emit_stale_close = std::move(deferred_on_closed);
+    }
+    ASSERT_TRUE(static_cast<bool>(emit_stale_close));
+    emit_stale_close();
+
+    // Unstall server2: S1's stale on_closed is already ahead of S2's handshake/response
+    // callbacks on forwarder's strand, so 0x7101 only succeeds if S1's callback is ignored.
+    server2.release_stalled();
+    response.clear();
+    ASSERT_TRUE(receive_udp(client, response, 2s));
+    ASSERT_TRUE(response.size() >= 2);
+    ASSERT_EQ(response[0], 0x71);
+    ASSERT_EQ(response[1], 0x01);
+
+    // A follow-up query must reuse S2 rather than opening a second TCP control session.
+    client.send_to(asio::buffer(dns_query(0x7102)), listen, 0, ec);
+    ASSERT_FALSE(ec);
+    response.clear();
+    ASSERT_TRUE(receive_udp(client, response, 2s));
+    ASSERT_TRUE(response.size() >= 2);
+    ASSERT_EQ(response[0], 0x71);
+    ASSERT_EQ(response[1], 0x02);
+    ASSERT_EQ(server2.tcp_accept_count(), 1u);
 }
 
 int main() {
