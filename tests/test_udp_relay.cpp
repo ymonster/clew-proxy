@@ -957,6 +957,263 @@ TEST(parking_watchdog_releases_fifo_direct_and_pins_generation) {
     ASSERT_EQ(late.outcome, clew::udp_publish_outcome::late_rejected);
 }
 
+TEST(parking_decided_oversize_drops_during_barrier_without_pool_overflow) {
+    auto tracker = std::make_unique<clew::UdpPortTracker>();
+    clew::UdpSessionTable table;
+    clew::PolicyPublisher publisher;
+    clew::PolicyReader reader(publisher);
+    clew::UdpPacketParker parker(*tracker, 50, 32);
+    std::mutex mutex;
+    std::condition_variable condition;
+    struct SentInfo {
+        uint8_t marker;
+        UINT length;
+        UINT outbound;
+    };
+    std::vector<SentInfo> sent;
+    bool first_started = false;
+    bool unblock_first = false;
+    bool abort_gate = false;
+
+    clew::windivert_network_udp network(
+        *tracker, uint16_t{19999}, table, publisher, &parker,
+        [&mutex, &condition, &sent, &first_started, &unblock_first, &abort_gate](
+            const uint8_t* packet, UINT length, const WINDIVERT_ADDRESS* address) {
+            std::unique_lock lock(mutex);
+            const auto marker = packet[28];
+            sent.push_back({marker, length, address->Outbound});
+            if (marker == 1) {
+                first_started = true;
+                condition.notify_all();
+                condition.wait_for(lock, 5s, [&unblock_first, &abort_gate] {
+                    return unblock_first || abort_gate;
+                });
+            }
+            return true;
+        });
+    network.start_parker();
+
+    struct ScopedGateUnblock {
+        std::mutex& mutex;
+        std::condition_variable& condition;
+        bool& abort_gate;
+
+        ScopedGateUnblock(std::mutex& mu,
+                          std::condition_variable& cv,
+                          bool& abort_flag) noexcept
+            : mutex(mu), condition(cv), abort_gate(abort_flag) {}
+        ScopedGateUnblock(const ScopedGateUnblock&) = delete;
+        ScopedGateUnblock& operator=(const ScopedGateUnblock&) = delete;
+        ScopedGateUnblock(ScopedGateUnblock&&) = delete;
+        ScopedGateUnblock& operator=(ScopedGateUnblock&&) = delete;
+
+        ~ScopedGateUnblock() noexcept {
+            try {
+                {
+                    std::lock_guard lock(mutex);
+                    abort_gate = true;
+                }
+                condition.notify_all();
+            } catch (...) {
+                // Best-effort test teardown; destructors must not throw.
+            }
+        }
+    };
+    ScopedGateUnblock unblock_guard{mutex, condition, abort_gate};
+
+    auto send_via_network = [&network, &reader](
+                                uint16_t port, uint8_t marker, int64_t timestamp,
+                                size_t payload_size = 32) {
+        auto packet = make_udp_datagram(
+            port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, marker, payload_size);
+        WINDIVERT_ADDRESS address{};
+        address.Timestamp = timestamp;
+        address.Outbound = 1;
+        network.handle_datagram(packet.data(), static_cast<UINT>(packet.size()),
+                                &address, reader);
+    };
+    auto wait_first_started = [&mutex, &condition, &first_started] {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(condition.wait_for(lock, 5s, [&first_started] { return first_started; }));
+    };
+    auto release_first = [&mutex, &condition, &unblock_first] {
+        std::lock_guard lock(mutex);
+        unblock_first = true;
+        condition.notify_all();
+    };
+    auto reset_gate = [&mutex, &first_started, &unblock_first] {
+        std::lock_guard lock(mutex);
+        first_started = false;
+        unblock_first = false;
+    };
+
+    constexpr uint16_t proxied_port = 55145;
+    send_via_network(proxied_port, 1, 1100);
+    send_via_network(proxied_port, 2, 1101);
+    const auto view = tracker->load(proxied_port);
+    const clew::udp_parked_ref head{
+        clew::udp_word_idx(view.word), clew::udp_word_gen(view.word)};
+    auto oversized_4k = make_udp_datagram(
+        proxied_port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x66, 4096);
+    WINDIVERT_ADDRESS addr{};
+    addr.Timestamp = 1102;
+    addr.Outbound = 1;
+    ASSERT_EQ(parker.append(head, oversized_4k.data(),
+                            static_cast<UINT>(oversized_4k.size()), addr, proxied_port),
+              clew::udp_append_result::oversize_dropped);
+    ASSERT_EQ(parker.snapshot().pending_oversize_drops, 1u);
+
+    clew::UdpTrackerEntry proxied_entry;
+    proxied_entry.pid = 1234;
+    proxied_entry.group_id = 1;
+    const auto proxied_pub = parker.publish(
+        proxied_port, udp_slot_state::proxied, proxied_entry, 1103);
+    proxied_entry.bind_gen = proxied_pub.generation;
+    wait_first_started();
+
+    auto oversized_16k = make_udp_datagram(
+        proxied_port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x77, 16384);
+    auto third = make_udp_datagram(
+        proxied_port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 3, 32);
+    ASSERT_TRUE(parker.append_decided(
+        proxied_port, udp_slot_state::proxied, proxied_entry,
+        oversized_16k.data(), static_cast<UINT>(oversized_16k.size()), addr));
+    ASSERT_TRUE(parker.append_decided(
+        proxied_port, udp_slot_state::proxied, proxied_entry,
+        third.data(), static_cast<UINT>(third.size()), addr));
+    release_first();
+
+    ASSERT_TRUE(wait_for([&mutex, &sent] {
+        std::lock_guard lock(mutex);
+        return sent.size() == 3;
+    }));
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(sent[0].marker, 1);
+        ASSERT_EQ(sent[1].marker, 2);
+        ASSERT_EQ(sent[2].marker, 3);
+        for (const auto& info : sent) ASSERT_EQ(info.outbound, 0u);
+    }
+    ASSERT_TRUE(wait_for([&parker] { return parker.snapshot().pool_in_use == 0u; }));
+    ASSERT_EQ(parker.snapshot().pending_oversize_drops, 2u);
+    ASSERT_EQ(parker.snapshot().gen_mismatch, 0u);
+    ASSERT_EQ(parker.snapshot().stale_drops, 0u);
+
+    // Steady-state large datagrams bypass the pool once the release barrier drains.
+    send_via_network(proxied_port, 0x55, 1104, 4096);
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(sent.size(), 4u);
+        ASSERT_EQ(sent[3].marker, 0x55);
+        ASSERT_EQ(sent[3].length, static_cast<UINT>(28 + 4096));
+        ASSERT_EQ(sent[3].outbound, 0u);
+    }
+
+    // Also verify direct and abandoned barriers drop oversized datagrams safely.
+    reset_gate();
+    constexpr uint16_t direct_port = 55148;
+    send_via_network(direct_port, 1, 1200);
+    send_via_network(direct_port, 2, 1201);
+    clew::UdpTrackerEntry direct_entry;
+    direct_entry.pid = 1235;
+    const auto direct_pub = parker.publish(
+        direct_port, udp_slot_state::direct, direct_entry, 1202);
+    direct_entry.bind_gen = direct_pub.generation;
+    wait_first_started();
+    auto direct_oversized = make_udp_datagram(
+        direct_port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x78, 16384);
+    ASSERT_TRUE(parker.append_decided(
+        direct_port, udp_slot_state::direct, direct_entry,
+        direct_oversized.data(), static_cast<UINT>(direct_oversized.size()), addr));
+    release_first();
+    ASSERT_TRUE(wait_for([&mutex, &sent] {
+        std::lock_guard lock(mutex);
+        return sent.size() == 6;
+    }));
+    ASSERT_TRUE(wait_for([&parker] { return parker.snapshot().pool_in_use == 0u; }));
+
+    reset_gate();
+    constexpr uint16_t abandoned_port = 55149;
+    send_via_network(abandoned_port, 1, 1300);
+    send_via_network(abandoned_port, 2, 1301);
+    parker.publish(abandoned_port, udp_slot_state::abandoned, {}, 1302);
+    wait_first_started();
+    auto abandoned_oversized = make_udp_datagram(
+        abandoned_port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x79, 16384);
+    ASSERT_TRUE(parker.append_decided(
+        abandoned_port, udp_slot_state::abandoned, {},
+        abandoned_oversized.data(), static_cast<UINT>(abandoned_oversized.size()), addr));
+    release_first();
+    ASSERT_TRUE(wait_for([&mutex, &sent] {
+        std::lock_guard lock(mutex);
+        return sent.size() == 8;
+    }));
+    ASSERT_TRUE(wait_for([&parker] { return parker.snapshot().pool_in_use == 0u; }));
+    ASSERT_EQ(parker.snapshot().pending_oversize_drops, 4u);
+    ASSERT_EQ(parker.snapshot().gen_mismatch, 0u);
+    ASSERT_EQ(parker.snapshot().stale_drops, 0u);
+    network.close();
+}
+
+TEST(parking_watchdog_does_not_abandon_already_decided_chain) {
+    ParkingFixture fixture(5);
+
+    // Mid-publish lock-split: tracker already transitioned to proxied while
+    // the old pending chain is still present in parker.chains_.
+    constexpr uint16_t port = 55146;
+    auto first = make_udp_datagram(
+        port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x41);
+    fixture.send(first, 100);
+    ASSERT_EQ(fixture.tracker->state(port), udp_slot_state::pending);
+
+    clew::UdpTrackerEntry entry;
+    entry.pid = 4242;
+    entry.group_id = 1;
+    entry.endpoint_id = 9;
+    const auto pub = fixture.tracker->publish(port, udp_slot_state::proxied, entry, 101);
+    ASSERT_EQ(pub.outcome, clew::udp_publish_outcome::released_parked);
+    ASSERT_TRUE(pub.parked.valid());
+    entry.bind_gen = pub.generation;
+
+    ASSERT_FALSE(fixture.parker->abandon(
+        pub.parked, port, fixture.tracker->load(port).word, 100));
+    std::this_thread::sleep_for(30ms);
+    ASSERT_EQ(fixture.tracker->state(port), udp_slot_state::proxied);
+    ASSERT_EQ(fixture.parker->snapshot().released_by_watchdog, 0u);
+    ASSERT_TRUE(fixture.sent().empty());
+
+    fixture.parker->release(pub.parked, port, udp_slot_state::proxied, entry);
+    ASSERT_TRUE(wait_for([&fixture] { return fixture.sent().size() == 1; }));
+    ASSERT_TRUE(wait_for([&fixture] { return fixture.parker->snapshot().pool_in_use == 0; }));
+    ASSERT_EQ(fixture.sent()[0].address.Outbound, 0);
+    ASSERT_EQ(fixture.sent()[0].packet[28], 0x41);
+    ASSERT_EQ(fixture.parker->snapshot().gen_mismatch, 0u);
+    ASSERT_EQ(fixture.parker->snapshot().stale_drops, 0u);
+
+    auto second = make_udp_datagram(
+        port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x42);
+    fixture.send(second, 102);
+    ASSERT_EQ(fixture.sent().size(), 2u);
+    ASSERT_EQ(fixture.sent()[1].address.Outbound, 0);
+    ASSERT_EQ(fixture.network->abandoned_pass_count(), 0u);
+
+    // Mid-close lock-split: tracker already transitioned to empty while
+    // the old pending chain is still present in parker.chains_.
+    constexpr uint16_t close_port = 55147;
+    auto close_pkt = make_udp_datagram(
+        close_port, clew::CidrRange::ip_to_uint("203.0.113.9"), 443, 0x43);
+    fixture.send(close_pkt, 200);
+    const auto closed = fixture.tracker->on_close(close_port, 4242, 9, 201);
+    ASSERT_TRUE(closed.parked.valid());
+    std::this_thread::sleep_for(30ms);
+    ASSERT_EQ(fixture.tracker->state(close_port), udp_slot_state::empty);
+    ASSERT_EQ(fixture.parker->snapshot().released_by_watchdog, 0u);
+
+    fixture.parker->drop(closed.parked);
+    ASSERT_EQ(fixture.parker->snapshot().dropped_on_close, 1u);
+    ASSERT_EQ(fixture.parker->snapshot().pool_in_use, 0u);
+}
+
 TEST(parking_kill_switch_preserves_unparked_and_decided_paths) {
     auto tracker = std::make_unique<clew::UdpPortTracker>();
     clew::UdpSessionTable table;

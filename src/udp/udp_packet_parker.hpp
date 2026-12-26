@@ -59,6 +59,7 @@ enum class udp_park_result : uint8_t {
 
 enum class udp_append_result : uint8_t {
     parked,
+    oversize_dropped,
     overflow_dropped,
     pool_exhausted_dropped,
     stale_dropped,
@@ -195,6 +196,10 @@ public:
             return udp_append_result::stale_dropped;
         }
 
+        if (length > MAX_PACKET) {
+            pending_oversize_drops_.fetch_add(1, std::memory_order_relaxed);
+            return udp_append_result::oversize_dropped;
+        }
         auto& packets = active->second.packets;
         if (packets.size() >= MAX_PACKETS_PER_PORT) {
             pending_overflow_drops_.fetch_add(1, std::memory_order_relaxed);
@@ -219,6 +224,10 @@ public:
         if (barrier->second.decision != decision ||
             barrier->second.bind_gen != entry.bind_gen) {
             stale_drops_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (length > MAX_PACKET) {
+            pending_oversize_drops_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
         if (barrier->second.remaining >= MAX_PACKETS_PER_PORT) {
@@ -250,11 +259,14 @@ public:
 
     bool abandon(udp_parked_ref head, uint16_t port, uint64_t expected,
                  int64_t timestamp) {
+        using enum udp_slot_state;
+        const auto pending_word = udp_pack_word(pending, head.gen, head.idx);
+        if (!head.valid() || expected != pending_word) return false;
         auto ordered = lock_port(port);
-        if (!tracker_.pin_abandoned(port, expected, timestamp)) return false;
+        if (!tracker_.pin_abandoned(port, pending_word, timestamp)) return false;
         std::lock_guard lock(mu_);
-        update_decision_locked(port, udp_slot_state::abandoned, 0, {});
-        release_locked(head, port, udp_slot_state::abandoned, 0, {}, true);
+        update_decision_locked(port, abandoned, 0, {});
+        release_locked(head, port, abandoned, 0, {}, true);
         signal_queue();
         return true;
     }
@@ -474,6 +486,7 @@ private:
 
     udp_parked_ref allocate_packet(const uint8_t* packet, UINT length,
                                    const WINDIVERT_ADDRESS& address, uint16_t port) {
+        if (length > MAX_PACKET) return {};
         const uint32_t start = pool_hint_.fetch_add(1, std::memory_order_relaxed) % pool_size_;
         for (uint32_t offset = 0; offset < pool_size_; ++offset) {
             const uint32_t idx = (start + offset) % pool_size_;
@@ -568,9 +581,12 @@ private:
             std::lock_guard lock(mu_);
             for (const auto& [idx, parked] : chains_) {
                 if (now - parked.first_park_qpc < watchdog_ticks_) continue;
+                const auto expected_word = udp_pack_word(
+                    udp_slot_state::pending, parked.head.gen, parked.head.idx);
                 const auto view = tracker_.load(parked.port);
+                if (view.word != expected_word) continue;
                 expired.push_back({parked.port, parked.head,
-                                   pool_[parked.head.idx].kernel_ts, view.word});
+                                   pool_[parked.head.idx].kernel_ts, expected_word});
             }
         }
         for (const auto& head : expired) {
@@ -619,6 +635,11 @@ private:
         uint8_t packet[MAX_PACKET];
         WINDIVERT_ADDRESS address = entry.address;
         const UINT length = entry.length;
+        if (length > MAX_PACKET) {
+            stale_drops_.fetch_add(1, std::memory_order_relaxed);
+            free(request.ref.idx);
+            return;
+        }
         const auto parked_at = entry.park_qpc;
         std::memcpy(packet, entry.packet, length);
         free(request.ref.idx);
