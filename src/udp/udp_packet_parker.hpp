@@ -59,6 +59,7 @@ enum class udp_park_result : uint8_t {
 
 enum class udp_append_result : uint8_t {
     parked,
+    oversize_dropped,
     overflow_dropped,
     pool_exhausted_dropped,
     stale_dropped,
@@ -195,6 +196,10 @@ public:
             return udp_append_result::stale_dropped;
         }
 
+        if (length > MAX_PACKET) {
+            pending_oversize_drops_.fetch_add(1, std::memory_order_relaxed);
+            return udp_append_result::oversize_dropped;
+        }
         auto& packets = active->second.packets;
         if (packets.size() >= MAX_PACKETS_PER_PORT) {
             pending_overflow_drops_.fetch_add(1, std::memory_order_relaxed);
@@ -219,6 +224,10 @@ public:
         if (barrier->second.decision != decision ||
             barrier->second.bind_gen != entry.bind_gen) {
             stale_drops_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (length > MAX_PACKET) {
+            pending_oversize_drops_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
         if (barrier->second.remaining >= MAX_PACKETS_PER_PORT) {
@@ -474,6 +483,7 @@ private:
 
     udp_parked_ref allocate_packet(const uint8_t* packet, UINT length,
                                    const WINDIVERT_ADDRESS& address, uint16_t port) {
+        if (length > MAX_PACKET) return {};
         const uint32_t start = pool_hint_.fetch_add(1, std::memory_order_relaxed) % pool_size_;
         for (uint32_t offset = 0; offset < pool_size_; ++offset) {
             const uint32_t idx = (start + offset) % pool_size_;
@@ -619,6 +629,11 @@ private:
         uint8_t packet[MAX_PACKET];
         WINDIVERT_ADDRESS address = entry.address;
         const UINT length = entry.length;
+        if (length > MAX_PACKET) {
+            stale_drops_.fetch_add(1, std::memory_order_relaxed);
+            free(request.ref.idx);
+            return;
+        }
         const auto parked_at = entry.park_qpc;
         std::memcpy(packet, entry.packet, length);
         free(request.ref.idx);
