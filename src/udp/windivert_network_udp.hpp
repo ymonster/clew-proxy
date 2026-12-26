@@ -41,9 +41,14 @@ public:
 
     ~windivert_network_udp() { close(); }
 
+    // Keep DHCPv4 on the interface Windows selected. Even direct passthrough
+    // reinjects outbound packets, which can break discovery before a lease exists.
+    static constexpr const char* capture_filter =
+        "ip and udp and outbound and !loopback "
+        "and (udp.SrcPort != 68 or udp.DstPort != 67)";
+
     bool open() {
-        const char* filter = "ip and udp and outbound and !loopback";
-        handle_ = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 0, 0);
+        handle_ = WinDivertOpen(capture_filter, WINDIVERT_LAYER_NETWORK, 0, 0);
         if (handle_ == INVALID_HANDLE_VALUE) {
             PC_LOG_ERROR("[WD-NET-UDP] Open failed: {}", GetLastError());
             return false;
@@ -52,7 +57,7 @@ public:
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_TIME, 2000);
         WinDivertSetParam(handle_, WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
-        PC_LOG_INFO("[WD-NET-UDP] Opened (filter: {})", filter);
+        PC_LOG_INFO("[WD-NET-UDP] Opened (filter: {})", capture_filter);
         return true;
     }
 

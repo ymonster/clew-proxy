@@ -529,6 +529,30 @@ static std::vector<uint8_t> make_udp_datagram(
     return packet;
 }
 
+TEST(network_filter_leaves_dhcpv4_client_packets_to_windows) {
+    constexpr auto filter = clew::windivert_network_udp::capture_filter;
+    ASSERT_TRUE(WinDivertHelperCompileFilter(filter, WINDIVERT_LAYER_NETWORK,
+                                            nullptr, 0, nullptr, nullptr));
+
+    WINDIVERT_ADDRESS address{};
+    address.Layer = WINDIVERT_LAYER_NETWORK;
+    address.Outbound = 1;
+    const auto matches = [&](const std::vector<uint8_t>& packet) {
+        return WinDivertHelperEvalFilter(filter, packet.data(),
+                                         static_cast<UINT>(packet.size()), &address);
+    };
+
+    auto discover = make_udp_datagram(68, INADDR_BROADCAST, 67);
+    reinterpret_cast<PWINDIVERT_IPHDR>(discover.data())->SrcAddr = INADDR_ANY;
+    ASSERT_FALSE(matches(discover));
+
+    const auto server = clew::CidrRange::ip_to_uint("192.0.2.1");
+    ASSERT_FALSE(matches(make_udp_datagram(68, server, 67)));  // Unicast renewal
+    ASSERT_TRUE(matches(make_udp_datagram(68, server, 53)));
+    ASSERT_TRUE(matches(make_udp_datagram(53000, server, 67)));
+    ASSERT_TRUE(matches(make_udp_datagram(53000, INADDR_BROADCAST, 3702)));
+}
+
 struct ParkingFixture {
     explicit ParkingFixture(int watchdog_ms = 50, uint32_t pool_size = 32)
         : reader(policies) {
